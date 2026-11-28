@@ -21,6 +21,7 @@ pub mod quota;
 pub mod render;
 pub mod session;
 pub mod skills;
+pub mod status_bar;
 pub mod tools;
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

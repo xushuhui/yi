@@ -43,6 +43,7 @@ impl Input {
         skills: Vec<(String, String)>,
         prompts: Vec<String>,
         planned: bool,
+        idle: Option<Box<dyn FnMut() + Send>>,
     ) -> Result<Input> {
         let mut history = FileBackedHistory::new(200)
             .map_err(|err| Error::Config(format!("初始化历史失败：{err}")))?;
@@ -66,11 +67,22 @@ impl Input {
             .with_description_offset(1)
             .with_correct_cursor_pos(false);
 
-        let editor = Reedline::create()
+        let mut editor = Reedline::create()
             .with_completer(Box::new(Skills(skills)))
             .with_history(Box::new(history))
             .with_menu(ReedlineMenu::EngineCompleter(Box::new(menu)))
-            .with_edit_mode(Box::new(Emacs::new(keys)));
+            .with_edit_mode(Box::new(Emacs::new(keys)))
+            // 多行粘贴必须整段进缓冲区，按一次回车作为一个消息提交；不打开时
+            // 终端按普通字符发换行，第一行就被当成回车提交，其余掉进草稿。
+            .use_bracketed_paste(true);
+
+        // 有常驻底栏时借用 reedline 的空闲回调：它在每次画完提示符后立刻调用，
+        // 正好用来补回被 `ESC[J` 擦掉的底栏。
+        if let Some(callback) = idle {
+            editor = editor
+                .with_poll_interval(std::time::Duration::from_millis(200))
+                .with_idle_callback(callback);
+        }
 
         Ok(Input { editor, planned })
     }
@@ -178,7 +190,8 @@ impl Prompt for MarkerPrompt {
     }
 
     fn render_prompt_multiline_indicator(&self) -> Cow<'_, str> {
-        Cow::Borrowed("::: ")
+        // 粘贴进来的续行与提示符等宽对齐，不再用 reedline 默认的 `::: `。
+        Cow::Owned(" ".repeat(if self.planned { 6 } else { 2 }))
     }
 
     fn render_prompt_history_search_indicator(&self, _: PromptHistorySearch) -> Cow<'_, str> {
@@ -195,6 +208,14 @@ pub fn keybindings() -> Keybindings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_multiline_prompt_indicator_matches_the_prompt_width() {
+        let plain = MarkerPrompt { planned: false };
+        assert_eq!(plain.render_prompt_multiline_indicator(), "  ");
+        let planned = MarkerPrompt { planned: true };
+        assert_eq!(planned.render_prompt_multiline_indicator(), "      ");
+    }
 
     #[test]
     fn the_prompt_announces_plan_mode() {

@@ -6,15 +6,16 @@
 
 | 路径 | 作用 |
 |---|---|
-| `src/main.rs` | 薄壳：参数、启动与重放、输入循环、斜杠命令、状态行与页脚、图片路径识别 |
-| `src/input.rs` | `reedline` 行编辑：历史、原地补全菜单、`Shift+Tab` 计划模式、`Ctrl-G` 挂图标记 |
+| `src/main.rs` | 薄壳：参数、启动与重放、输入循环、斜杠命令、底栏与回退页脚、图片路径识别 |
+| `src/input.rs` | `reedline` 行编辑：历史、原地补全菜单、`Shift+Tab` 计划模式、`Ctrl-G` 挂图标记、多行粘贴整段提交；底栏借它的空闲回调补画 |
+| `src/status_bar.rs` | 最后一行常驻底栏：`DECSTBM` 滚动区域、旋转帧与本轮耗时、页脚字段、共享句柄给空闲回调补画 |
 | `src/agent.rs` | 一轮对话的编排：循环、工具分发、连续失败检测、压缩触发 |
 | `src/provider.rs` | OpenAI 兼容的 HTTP/SSE 客户端；请求体、重试、用量解析、`x-opencode-session` 头 |
 | `src/session.rs` | JSONL 会话：追加、父链与当前路径、`/tree` 分支与回退、上下文重建、压缩规划、中断修复、`/new` 归档 |
 | `src/tools.rs` | 九个工具与 JSON Schema；锚点快照、bash 日志与进程组；子 agent 的只读工具集 |
 | `src/config.rs` | 供应商预置、配置文件、密钥与代理、系统提示词组装 |
 | `src/render.rs` | 行式 markdown：标题/列表/引用/表格对齐、代码块交 `bat`、消息底色带（`Band`） |
-| `src/quota.rs` | opencode-go 额度窗口：后台刷新 `/v1/usage`，给页脚提供已用百分比与重置倒计时 |
+| `src/quota.rs` | opencode-go 额度窗口：后台刷新 `/v1/usage`，给底栏提供已用百分比与重置倒计时 |
 | `src/complete.rs` | 斜杠命令与技能名候选计算；菜单由 `input` 画，不做行内灰字 |
 | `src/clipboard.rs` | `Ctrl-G` 在提交时用 `osascript` 从剪贴板取 PNG，落到 `$YI_HOME/clipboard/` |
 | `src/jobs.rs` | 进程内后台命令登记表，最多 3 条；跑完的结果下一轮取回对话 |
@@ -39,7 +40,7 @@ main::run
           没有          → 退出 loop
       → maybe_compact（超过窗口一半就写 compaction 条目）
       → Usage
-  → 打印页脚、cancel::disarm、Renderer::finish
+  → 刷新底栏（或回退页脚）、cancel::disarm、Renderer::finish
 ```
 
 结构性事实：没有异步运行时；取消有两条入口（SIGINT / 终端字节）共用一个原子标志；会话前缀只追加才能命中供应商缓存；工具错误以 `ERROR: ...` 回灌而不中断循环。

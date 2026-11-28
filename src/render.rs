@@ -159,10 +159,16 @@ pub fn user_block(line: &str, prompt: &str, theme: &Theme, width: usize) -> Stri
         return String::new();
     }
     // reedline 只画「提示符 + 正文」，左边那格留白是我们重画时才加的，
-    // 所以行数要按原样算，否则边界宽度会把上面一行也擦掉。
-    let used = display_width(prompt) + display_width(line);
-    let rows = used.div_ceil(width).max(1);
-    let padded = 1 + used;
+    // 所以行数要按原样算，否则边界宽度会把上面一行也擦掉。粘贴进来的多行
+    // 正文各占一行，续行用与提示符等宽的空白对齐（与 MarkerPrompt 一致）。
+    let prompt_width = display_width(prompt);
+    let segments: Vec<&str> = line.split('\n').collect();
+    let mut rows = 0;
+    for segment in &segments {
+        rows += (prompt_width + display_width(segment))
+            .div_ceil(width)
+            .max(1);
+    }
     let block = rows + 2;
     let mut out = String::new();
     // 从输入行下面一行上移到块首（上留白行）。
@@ -177,16 +183,79 @@ pub fn user_block(line: &str, prompt: &str, theme: &Theme, width: usize) -> Stri
     }
     // 回到块首，再下移一行到文字行。
     out.push_str(&format!("\x1b[{}A\r\x1b[1B", block - 1));
-    out.push_str(theme.user_bg);
-    out.push(' ');
-    let text = format!("{}{prompt}{}{line}", theme.muted, RESET);
-    out.push_str(&text.replace(RESET, &format!("{RESET}{}", theme.user_bg)));
-    if padded < width {
-        out.push_str(&" ".repeat(width - padded));
+    let continuation = " ".repeat(prompt_width);
+    for (index, segment) in segments.iter().enumerate() {
+        let indicator = if index == 0 { prompt } else { &continuation };
+        out.push_str(theme.user_bg);
+        out.push(' ');
+        let text = format!("{}{indicator}{}{segment}", theme.muted, RESET);
+        out.push_str(&text.replace(RESET, &format!("{RESET}{}", theme.user_bg)));
+        if index + 1 < segments.len() {
+            out.push_str("\r\n");
+        }
     }
     out.push_str(RESET);
-    out.push_str("\r\n");
+    // 光标必须落到块外一行：下留白行已经画好，紧跟其后的页面底色行
+    // 若还停在同一行，就会把它整行盖掉（用户块看起来少一行）。
+    out.push_str("\r\n\r\n");
     out
+}
+
+/// 底栏的整行内容：左边是状态标记，右边是页脚；超宽时从左侧省略，保留模型与额度。
+///
+/// `marker` 是 `yi` 或旋转帧 + 本轮耗时，`content` 是去掉方括号的页脚文本。
+/// 行尾补满整宽，底色只作用于真正写出的格子——与回复区的 `Band` 同一个理由。
+pub fn bar_line(
+    marker: &str,
+    marker_color: &str,
+    content: &str,
+    width: usize,
+    color: bool,
+) -> String {
+    let background = if color { DRACULA.page_bg } else { "" };
+    let reset = if color { RESET } else { "" };
+    let styled_marker = if color {
+        format!("{marker_color}{marker}{RESET}{background}")
+    } else {
+        marker.to_string()
+    };
+    let prefix_cells = 1 + display_width(marker) + 3;
+    let budget = width.saturating_sub(prefix_cells + 1);
+    let content = if display_width(content) > budget {
+        truncate_start(content, budget)
+    } else {
+        content.to_string()
+    };
+    let used = prefix_cells + display_width(&content);
+    let mut out = String::from(background);
+    out.push(' ');
+    out.push_str(&styled_marker);
+    out.push_str(" · ");
+    out.push_str(&content);
+    if used < width {
+        out.push_str(&" ".repeat(width - used));
+    }
+    out.push_str(reset);
+    out
+}
+
+/// 从左边截断到 `budget` 个显示列，前面补一个省略号。
+fn truncate_start(text: &str, budget: usize) -> String {
+    if budget == 0 {
+        return String::new();
+    }
+    let mut tail: Vec<char> = Vec::new();
+    let mut used = 1; // 省略号本身
+    for ch in text.chars().rev() {
+        let cells = char_width(ch);
+        if used + cells > budget {
+            break;
+        }
+        used += cells;
+        tail.push(ch);
+    }
+    tail.reverse();
+    format!("…{}", tail.into_iter().collect::<String>())
 }
 
 /// 终端够不够宽、能不能着色，由调用方判断一次，之后固定。
@@ -1101,6 +1170,31 @@ mod tests {
     }
 
     #[test]
+    fn the_bar_keeps_the_right_side_when_it_overflows() {
+        let content = "~/gp/yi main · 13% · 缓存 87% · OpenCode Go · DeepSeek V4.1 Flash";
+        let line = bar_line("yi", DRACULA.muted, content, 40, false);
+        assert_eq!(display_width(&line), 40, "{line:?}");
+        assert!(line.starts_with(" yi · "), "{line:?}");
+        assert!(line.contains('…'), "超宽要从左侧省略：{line:?}");
+        assert!(
+            line.ends_with("Flash") || line.contains("Flash"),
+            "{line:?}"
+        );
+    }
+
+    #[test]
+    fn the_bar_shows_the_working_marker_on_a_full_width_background() {
+        let line = bar_line("⠋ 12s", DRACULA.heading, "~/gp/yi · 0%", 30, true);
+        assert!(line.starts_with(DRACULA.page_bg), "{line:?}");
+        assert!(
+            line.contains(&format!("{}⠋ 12s{RESET}", DRACULA.heading)),
+            "{line:?}"
+        );
+        assert!(line.ends_with(RESET), "{line:?}");
+        assert_eq!(display_width(&line), 30, "{line:?}");
+    }
+
+    #[test]
     fn a_band_pads_each_line_and_resets_the_background() {
         let mut band = Band::new(DRACULA.page_bg, 12, true);
         let out = band.paint("abc\ndef");
@@ -1144,6 +1238,21 @@ mod tests {
         assert_eq!(out.matches(DRACULA.user_bg).count(), 5, "{out:?}");
         assert!(out.contains("\x1b[1B"), "{out:?}");
         assert!(out.contains("abcdefg"), "{out:?}");
+        assert!(
+            out.ends_with(&format!("{RESET}\r\n\r\n")),
+            "光标要落到块外，否则下留白会被下一段底色盖掉：{out:?}"
+        );
+    }
+
+    #[test]
+    fn the_user_block_keeps_pasted_lines_aligned_and_counts_their_rows() {
+        let out = user_block("第一行\n第二行", "> ", &DRACULA, 20);
+        // 两行正文 + 上下留白；光标从输入末行下面上移三行到块首。
+        assert!(out.starts_with("\x1b[3A\r"), "{out:?}");
+        assert!(strip_ansi(&out).contains("   第二行"), "{out:?}");
+        let wrapped = user_block("一二三四五六七八\nx", "> ", &DRACULA, 10);
+        // 第一段折两行、第二段一行，共三行。
+        assert!(wrapped.starts_with("\x1b[4A\r"), "{wrapped:?}");
     }
 
     #[test]

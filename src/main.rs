@@ -64,13 +64,33 @@ fn run() -> Result<()> {
     let theme = render::DRACULA;
     // 行编辑器只给真人用：标准输入是管道时一个字节都不加。
     let interactive = io::stdin().is_terminal();
+    // 常驻底栏：左边状态标记、右边页脚。管道与 NO_COLOR 时回退成每轮页脚。
+    let bar = yi::status_bar::BottomBar::new(color);
+    let mut last_usage = Usage::default();
+    if bar.enabled() {
+        bar.set_content(bar_content(&agent, &cwd, &last_usage, &theme));
+        print!("{}", bar.setup(&theme));
+    }
     // 剪贴板图片落在数据目录里，不落 /tmp：会话只记路径，重启后还要能读到。
     let clip_dir = cfg.home.join("clipboard");
+    let idle = if bar.enabled() {
+        let bar = bar.clone();
+        Some(Box::new(move || {
+            let out = bar.idle(&theme);
+            if !out.is_empty() {
+                print!("{out}");
+                let _ = io::stdout().flush();
+            }
+        }) as Box<dyn FnMut() + Send>)
+    } else {
+        None
+    };
     let mut input = if interactive {
         Some(yi::input::Input::new(
             skills,
             agent.prompt_history(),
             agent.plan(),
+            idle,
         )?)
     } else {
         None
@@ -84,8 +104,7 @@ fn run() -> Result<()> {
             .max(20);
         renderer = renderer.with_width(width);
     }
-    // 处理中的状态行：只在真终端里动，管道输出一个字节都不写。
-    let mut status = Status::new(io::stdout().is_terminal(), color);
+    let mut stage = String::new();
 
     println!(
         "yi · {} · {} · {cwd}",
@@ -102,6 +121,12 @@ fn run() -> Result<()> {
     // 上一轮里敲的字：轮末取出来放回提示符，免得白打。
     let mut draft = String::new();
     loop {
+        // 每轮或每条命令回到这里：顺手同步底栏内容，并在窗口尺寸变过时重设边距。
+        if bar.enabled() {
+            bar.set_content(bar_content(&agent, &cwd, &last_usage, &theme));
+            print!("{}", bar.refresh(&theme));
+        }
+        bar.mark_dirty();
         let prefill = std::mem::take(&mut draft);
         let line = match &mut input {
             Some(input) => {
@@ -196,53 +221,47 @@ fn run() -> Result<()> {
                 ))
             );
         }
-        // 干活期间藏光标：状态行原地刷新，光标停在行尾会被当成「又在等你输入」。
+        // 干活期间藏光标：底栏独立于输入行，光标停在行尾会被当成「又在等你输入」。
         hide_cursor();
-        status.set("等待模型");
+        announce_stage(&mut stage, "等待模型");
+        print!("{}", bar.start(&theme));
         title.start_working();
         let result = agent.submit_with_images(&message, &images, &mut |event| match event {
-            // 空转一下：刷新「等待模型 3.2s」这类状态行，不代表有内容。
+            // 空转一下：推进底栏的旋转帧与耗时，不代表有内容。
             Event::Tick => {
-                status.tick();
                 title.spin();
+                print!("{}", bar.tick(&theme));
+                let _ = io::stdout().flush();
             }
             Event::Text(text) => {
-                let previous = status.clear();
                 title.spin();
                 let out = renderer.push(&text);
                 if !out.is_empty() {
                     print!("{}", band.paint(&out));
                 }
-                status.resume(previous);
                 let _ = io::stdout().flush();
             }
             Event::Reasoning(_) => {
-                // 只在第一次把阶段换成「思考中」，之后不重置计时。
-                if status.label() != Some("思考中") {
-                    status.set("思考中");
-                }
+                announce_stage(&mut stage, "思考中");
                 title.spin();
             }
             Event::Notice(notice) => {
                 let half = renderer.flush_line();
-                let previous = status.clear();
                 print!("{}", band.paint(&format!("{half}\n· {notice}\n")));
-                status.resume(previous);
                 let _ = io::stdout().flush();
             }
             Event::ToolCall { name, .. } => {
-                // 过程不打印：只在状态行里露一下工具名，失败时才有红行。
-                status.set(&format!("运行 {name}"));
+                // 过程不打印：只在终端状态里露一下工具名，失败时才有红行。
+                announce_stage(&mut stage, &format!("运行 {name}"));
                 title.spin();
             }
             Event::ToolResult { name, note, failed } => {
-                // 成功时没有可打印的内容：只把状态行推回「等待模型」。
+                // 成功时没有可打印的内容：只把阶段推回「等待模型」。
                 if note.is_empty() {
-                    status.set("等待模型");
+                    announce_stage(&mut stage, "等待模型");
                     return;
                 }
                 let half = renderer.flush_line();
-                status.clear();
                 let short: String = note.chars().take(160).collect();
                 let line = if failed {
                     render::tool_line(&name, &short, color, &theme)
@@ -251,12 +270,11 @@ fn run() -> Result<()> {
                 };
                 print!("{}", band.paint(&format!("{half}{line}\n")));
                 // 工具跑完必然是再一次模型往返。
-                status.set("等待模型");
+                announce_stage(&mut stage, "等待模型");
                 let _ = io::stdout().flush();
             }
         });
 
-        status.clear();
         show_cursor();
         draft = yi::cancel::take_draft();
         match &result {
@@ -274,40 +292,48 @@ fn run() -> Result<()> {
             }
         }
         yi::cancel::disarm();
-        // 把没换行的半行、没闭合的代码块放出来，再打页脚。
+        // 把没换行的半行、没闭合的代码块放出来。
         let tail = renderer.finish();
         print!("{}", band.paint(&tail));
-        match result {
-            Ok(usage) => {
-                let branch = git_branch(&cwd);
-                let line = format!(
-                    "\n{}\n",
-                    footer(Footer {
-                        usage: &usage,
-                        window: agent.window(),
-                        place: &short_project(&cwd),
-                        branch: branch.as_deref(),
-                        plan: agent.plan(),
-                        provider: agent.provider_display(),
-                        model: agent.model_display(),
-                        quota: if agent.provider_id() == "opencode-go" {
-                            yi::quota::suffix(yi::quota::now_ms())
-                        } else {
-                            None
-                        }
-                        .as_deref(),
-                        color,
-                        theme: &theme,
-                    })
-                );
-                print!("{}", band.paint(&line));
-            }
+        match &result {
+            Ok(usage) => last_usage = usage.clone(),
             Err(err) => {
                 print!("{}", band.paint(&format!("\n{err}\n")));
             }
         }
+        if bar.enabled() {
+            bar.set_content(bar_content(&agent, &cwd, &last_usage, &theme));
+            print!("{}", bar.stop(&theme));
+        } else if let Ok(usage) = &result {
+            // 管道、重定向、NO_COLOR：没有底栏，保留每轮页脚。
+            let branch = git_branch(&cwd);
+            let line = format!(
+                "\n{}\n",
+                footer(Footer {
+                    usage,
+                    window: agent.window(),
+                    place: &short_project(&cwd),
+                    branch: branch.as_deref(),
+                    plan: agent.plan(),
+                    provider: agent.provider_display(),
+                    model: agent.model_display(),
+                    quota: if agent.provider_id() == "opencode-go" {
+                        yi::quota::suffix(yi::quota::now_ms())
+                    } else {
+                        None
+                    }
+                    .as_deref(),
+                    color,
+                    theme: &theme,
+                })
+            );
+            print!("{}", band.paint(&line));
+        }
         print!("{}", band.close());
+        let _ = io::stdout().flush();
     }
+    print!("{}", bar.finish());
+    let _ = io::stdout().flush();
     // 退出时把还在跑的后台命令整组杀掉，不留孤儿进程。
     yi::jobs::kill_all();
     title.ready();
@@ -604,6 +630,40 @@ struct Footer<'a> {
     theme: &'a render::Theme,
 }
 
+/// 底栏内容：去掉页脚方括号的纯文本（底栏自己上底色，不再嵌套前景色）。
+fn bar_content(agent: &Agent, cwd: &str, usage: &Usage, theme: &render::Theme) -> String {
+    let branch = git_branch(cwd);
+    let quota = if agent.provider_id() == "opencode-go" {
+        yi::quota::suffix(yi::quota::now_ms())
+    } else {
+        None
+    };
+    let text = footer(Footer {
+        usage,
+        window: agent.window(),
+        place: &short_project(cwd),
+        branch: branch.as_deref(),
+        plan: agent.plan(),
+        provider: agent.provider_display(),
+        model: agent.model_display(),
+        quota: quota.as_deref(),
+        color: false,
+        theme,
+    });
+    text.trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string()
+}
+
+/// 阶段只播报一次：OSC 7501 是给终端看的，重复同一条没有意义。
+fn announce_stage(current: &mut String, label: &str) {
+    if current != label {
+        current.clear();
+        current.push_str(label);
+        program_status::working(label);
+    }
+}
+
 fn footer(f: Footer<'_>) -> String {
     let Footer {
         usage,
@@ -770,176 +830,6 @@ fn title_sequence(mark: char, project: &str) -> String {
     format!("\x1b]0;yi {mark} {project}\x07")
 }
 
-/// 处理中的单行状态：阶段名 + 已耗时，用回车回到行首原地重画。
-///
-/// 行式界面的底线仍是「只往下打印」，这里唯一的例外就是这一行：它随时会被擦掉，
-/// 不留下历史。见 `docs/adr/0009-progress-line-in-place.md`。
-struct Status {
-    /// 只有真终端才动；管道、重定向里一个字节都不写。
-    enabled: bool,
-    /// 上色时整行压暗，避免和正文抢注意力。
-    dim: bool,
-    theme: render::Theme,
-    stage: Option<(String, std::time::Instant)>,
-    /// 这一行现在是否真的画在屏幕上：擦之前得先知道有没有东西可擦。
-    drawn: bool,
-    last_draw: std::time::Instant,
-}
-
-impl Status {
-    fn new(enabled: bool, dim: bool) -> Self {
-        Self {
-            enabled,
-            dim,
-            theme: render::DRACULA,
-            stage: None,
-            drawn: false,
-            last_draw: std::time::Instant::now(),
-        }
-    }
-
-    fn label(&self) -> Option<&str> {
-        self.stage.as_ref().map(|(label, _)| label.as_str())
-    }
-
-    /// 换阶段并立刻画一次；计时从这一刻重新开始。
-    ///
-    /// 阶段一变就顺手告诉终端（OSC 7501）：状态行给人看，程序状态给 Rex 这类
-    /// 终端看，两者说的是同一件事。
-    fn set(&mut self, stage: &str) {
-        let changed = self.label() != Some(stage);
-        self.stage = Some((stage.to_string(), std::time::Instant::now()));
-        self.draw();
-        if changed {
-            program_status::working(stage);
-        }
-    }
-
-    /// 每 200 毫秒最多重画一次：秒数在跳，但不值得为它刷屏。
-    ///
-    /// 等待期间你可能在打下一句话，草稿变了也要重画，所以条件不只「有阶段」。
-    fn tick(&mut self) {
-        let busy = self.stage.is_some() || !yi::cancel::draft_text().is_empty();
-        if busy && self.last_draw.elapsed().as_millis() >= 100 {
-            self.draw();
-        }
-    }
-
-    /// 擦掉状态行并把它交回来，打印完别的内容再 `resume` 回去。
-    fn clear(&mut self) -> Option<(String, std::time::Instant)> {
-        let stage = self.stage.take();
-        if self.drawn {
-            print!("\r\x1b[K");
-            self.drawn = false;
-            let _ = io::stdout().flush();
-        }
-        stage
-    }
-
-    fn resume(&mut self, stage: Option<(String, std::time::Instant)>) {
-        self.stage = stage;
-        self.draw();
-    }
-
-    fn draw(&mut self) {
-        if !self.enabled {
-            return;
-        }
-        let draft = yi::cancel::draft_text();
-        let line = match &self.stage {
-            Some((label, started)) => {
-                let width = render::terminal_width().unwrap_or(80);
-                status_line(
-                    label,
-                    started.elapsed().as_secs_f32(),
-                    self.dim,
-                    &draft,
-                    width,
-                    &self.theme,
-                )
-            }
-            None if draft.is_empty() => {
-                if self.drawn {
-                    print!("\r\x1b[K");
-                    self.drawn = false;
-                    let _ = io::stdout().flush();
-                }
-                return;
-            }
-            // 流式输出期间没有阶段，只把草稿挂在行尾，你才知道字进去了。
-            None => {
-                let width = render::terminal_width().unwrap_or(80);
-                let mut line = String::from("\r\x1b[K");
-                if self.dim {
-                    line.push_str(self.theme.muted);
-                }
-                line.push_str("> ");
-                line.push_str(&tail_cells(&draft, width.saturating_sub(3)));
-                if self.dim {
-                    line.push_str(render::RESET);
-                }
-                line
-            }
-        };
-        print!("{line}");
-        self.drawn = true;
-        let _ = io::stdout().flush();
-        self.last_draw = std::time::Instant::now();
-    }
-}
-
-/// 状态行的可见内容：回车回到行首、清掉整行，再写新的。
-///
-/// 行尾挂你轮内敲的草稿，随状态行一起重画；宽度不够时只留草稿的尾巴，
-/// 因为最新的字在最右边。
-fn status_line(
-    label: &str,
-    secs: f32,
-    dim: bool,
-    draft: &str,
-    width: usize,
-    theme: &render::Theme,
-) -> String {
-    let head = format!("{label} {secs:.1}s");
-    let mut out = String::from("\r\x1b[K");
-    if dim {
-        out.push_str(theme.muted);
-    }
-    out.push_str(&head);
-    if !draft.is_empty() {
-        // 留一格给行尾：写满整行会触发终端折行。
-        let budget = width.saturating_sub(render::display_width(&head) + 3 + 2 + 1);
-        if budget >= 6 {
-            out.push_str(" · > ");
-            out.push_str(&tail_cells(draft, budget));
-        }
-    }
-    if dim {
-        out.push_str(render::RESET);
-    }
-    out
-}
-
-/// 取显示宽度的末尾若干格；截过就加省略号。
-fn tail_cells(text: &str, cells: usize) -> String {
-    let mut width = 0;
-    let mut kept: Vec<char> = Vec::new();
-    for ch in text.chars().rev() {
-        let w = render::display_width(&ch.to_string());
-        if width + w > cells {
-            break;
-        }
-        width += w;
-        kept.push(ch);
-    }
-    let tail: String = kept.into_iter().rev().collect();
-    if tail.chars().count() < text.chars().count() {
-        format!("…{tail}")
-    } else {
-        tail
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -965,37 +855,6 @@ mod tests {
             title_sequence('\u{280b}', "fm-openapi"),
             "\x1b]0;yi \u{280b} fm-openapi\x07"
         );
-    }
-
-    #[test]
-    fn the_status_line_rewrites_itself_in_place() {
-        let plain = status_line("等待模型", 3.24, false, "", 80, &render::DRACULA);
-        assert_eq!(plain, "\r\x1b[K等待模型 3.2s");
-        let dim = status_line("运行 bash", 12.46, true, "", 80, &render::DRACULA);
-        assert_eq!(
-            dim,
-            format!(
-                "\r\x1b[K{}运行 bash 12.5s{}",
-                render::DRACULA.muted,
-                render::RESET
-            )
-        );
-    }
-
-    #[test]
-    fn the_status_line_carries_the_draft_you_typed() {
-        let line = status_line("等待模型", 3.2, false, "帮我看看这个", 80, &render::DRACULA);
-        assert_eq!(line, "\r\x1b[K等待模型 3.2s · > 帮我看看这个");
-    }
-
-    #[test]
-    fn a_long_draft_keeps_its_tail_because_that_is_where_you_type() {
-        let draft = "一二三四五六七八九十".repeat(5);
-        let line = status_line("等待模型", 3.2, false, &draft, 30, &render::DRACULA);
-        assert!(render::display_width(&line) <= 30, "不超宽：{line:?}");
-        assert!(line.ends_with("九十"), "保留最新的字：{line:?}");
-        assert!(line.contains('…'), "截断要有省略号：{line:?}");
-        assert!(line.starts_with("\r\x1b[K等待模型 3.2s · > "), "{line:?}");
     }
 
     #[test]

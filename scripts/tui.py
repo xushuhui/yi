@@ -11,6 +11,7 @@
     scripts/tui.py --keys '看看\\r' --tool 'read:{"path":"Cargo.toml","limit":3}' --reply '读完了'
     scripts/tui.py --keys '一\\r|二\\r' --replies '答一|答二' --bg
     scripts/tui.py --keys '开始\\r' --reply '第一段|第二段' --chunk-delay 0.2
+    scripts/tui.py --keys '长回答\\r' --resize '0:30x80' --resize '1:24x80'
 
 按键里的 `|` 是「停下来截一次屏」的位置；`\\r`、`\\n`、`\\t`、`\\x1b[Z`
 这些转义会被还原，中文原样发送。默认按当前目录、跑 ~/.local/bin/yi。
@@ -202,11 +203,26 @@ def main():
         "--chunk-delay", type=float, default=0.0, help="流式分段间隔（秒）；回复里的 | 分段"
     )
     parser.add_argument("--bg", action="store_true", help="打印每行的非默认底色区间")
+    parser.add_argument(
+        "--resize",
+        action="append",
+        default=[],
+        metavar="N:ROWSxCOLS",
+        help="在第 N 段按键之后改窗口尺寸（0 表示启动时），可重复",
+    )
     parser.add_argument("--rows", type=int, default=24)
     parser.add_argument("--cols", type=int, default=100)
     parser.add_argument("--delay", type=float, default=0.8, help="每段按键后等多久")
     parser.add_argument("--shots", type=int, default=0, help="只打印前 N 段之后的屏幕；0 表示全打")
     args = parser.parse_args()
+    resizes = {}
+    for spec in args.resize:
+        try:
+            after, size = spec.split(":", 1)
+            rows, cols = size.lower().split("x", 1)
+            resizes[int(after)] = (int(rows), int(cols))
+        except ValueError:
+            sys.exit(f"--resize 格式应为 N:行x列，收到 {spec}")
 
     pyte = load_pyte()
 
@@ -242,6 +258,9 @@ def main():
     stream = pyte.Stream(screen)
     pid, fd = pty.fork()
     if pid == 0:
+        # 子进程 exec 之前先把窗口尺寸定下来：Rust 启动时就要读它，
+        # 只靠父进程在 fork 之后设置会有竞态，底栏可能读到 0 行而禁用。
+        fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", args.rows, args.cols, 0, 0))
         env = {k: v for k, v in os.environ.items() if k != "NO_COLOR"}
         env.update(
             YI_HOME=home,
@@ -254,6 +273,10 @@ def main():
         os.execv(binary, ["yi"])
         os._exit(1)
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", args.rows, args.cols, 0, 0))
+
+    def apply_resize(rows, cols):
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        screen.resize(rows, cols)
 
     def pump(seconds):
         end = time.time() + seconds
@@ -300,10 +323,16 @@ def main():
 
     try:
         pump(2.0)
+        if 0 in resizes:
+            apply_resize(*resizes[0])
+            pump(0.2)
         segments = [segment for segment in args.keys.split("|")] if args.keys else []
         for number, segment in enumerate(segments, start=1):
             os.write(fd, decode_keys(segment).encode())
             pump(args.delay)
+            if number in resizes:
+                apply_resize(*resizes[number])
+                pump(0.3)
             if args.shots == 0 or number <= args.shots:
                 show(f"第 {number} 段")
         if not segments:
