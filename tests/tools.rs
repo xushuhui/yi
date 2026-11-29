@@ -256,7 +256,8 @@ fn a_background_command_returns_at_once_and_reports_on_the_next_turn() {
     let out = last_tool_output(&home);
     assert!(out.contains("已转入后台"), "{out}");
 
-    std::thread::sleep(std::time::Duration::from_millis(1800));
+    // GitHub 的 macOS runner 比本机慢；给后台命令留更宽裕的完成时间。
+    std::thread::sleep(std::time::Duration::from_millis(3000));
     let (text2, _, _) = collect(&mut agent, "继续");
     assert_eq!(text2, "ok2");
 

@@ -21,5 +21,8 @@ jobs:
           rustup update stable --no-self-update
           rustup default stable
           rustup component add rustfmt clippy
+      # 测试里的 grep/glob 直接调用 rg；GitHub 的 macOS 镜像默认没有。
+      - name: Install ripgrep
+        run: brew install ripgrep
       - name: Check
         run: scripts/check.sh
