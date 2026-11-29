@@ -54,21 +54,32 @@ pub struct Agent {
     log_dir: PathBuf,
 }
 
-impl Agent {
-    pub fn new(cfg: &Config, cwd: &str, session_path: &Path) -> Result<Agent> {
-        let session = Session::open(
-            session_path,
-            cwd,
-            &cfg.model,
-            cfg.effort.as_deref().unwrap_or("auto"),
-        )?;
-        let mut session = session;
-        // 上次被中断可能留下没配对的工具调用，先补平再发请求。
-        session.repair_interrupted()?;
-        // panic 时会话文件要靠这两个信息才能接一条 notice。
-        crate::crash::install(session_path, session.last_seq());
+/// 从会话与配置推导出来的字段；新建和切换共用，避免两套初始化逻辑漂移。
+struct AgentParts {
+    provider: Provider,
+    tools: Tools,
+    system: String,
+    effort: Option<String>,
+    compact_at: u64,
+    window: u64,
+    provider_id: String,
+    provider_display: String,
+    model_display: String,
+    plan: bool,
+    cfg: Config,
+    cwd: String,
+    session_id: String,
+    log_dir: PathBuf,
+}
+
+impl AgentParts {
+    fn build(cfg: &Config, session: &Session, cwd: &str) -> Result<AgentParts> {
         let effort = session.current_effort().or(cfg.effort.clone());
-        let log_dir = session_path.parent().unwrap_or(Path::new(".")).join("logs");
+        let log_dir = session
+            .path()
+            .parent()
+            .unwrap_or(Path::new("."))
+            .join("logs");
 
         // 上次在这个会话里 /switch 过：以会话记录为准，配置只作新会话的默认。
         let mut chosen = cfg.clone();
@@ -81,38 +92,130 @@ impl Agent {
                 chosen.model_display = model;
             }
         }
-        let cfg = &chosen;
 
         let session_id = session.id().to_string();
         let plan = session.current_plan();
         let mut tools = Tools::new(
             PathBuf::from(cwd),
             log_dir.clone(),
-            cfg.gopls.clone(),
-            cfg.phpantom.clone(),
-            cfg.rust_analyzer.clone(),
+            chosen.gopls.clone(),
+            chosen.phpantom.clone(),
+            chosen.rust_analyzer.clone(),
         );
         tools.set_plan(plan);
-        if let Some(key) = cfg.search_key.clone() {
-            tools.set_search(key, cfg.search_url.clone());
+        if let Some(key) = chosen.search_key.clone() {
+            tools.set_search(key, chosen.search_url.clone());
         }
-        Ok(Agent {
-            provider: Provider::new(cfg, &session_id),
-            session,
+        Ok(AgentParts {
+            provider: Provider::new(&chosen, &session_id),
             tools,
-            system: cfg.system_prompt(cwd),
+            system: chosen.system_prompt(cwd),
             effort,
-            compact_at: cfg.compact_at_tokens(),
-            window: cfg.context_window,
-            provider_id: cfg.provider.to_string(),
-            provider_display: cfg.display.to_string(),
-            model_display: cfg.model_display.clone(),
+            compact_at: chosen.compact_at_tokens(),
+            window: chosen.context_window,
+            provider_id: chosen.provider.to_string(),
+            provider_display: chosen.display.to_string(),
+            model_display: chosen.model_display.clone(),
             plan,
-            cfg: chosen.clone(),
             cwd: cwd.to_string(),
             session_id,
             log_dir,
+            cfg: chosen,
         })
+    }
+
+    fn into_agent(self, session: Session) -> Agent {
+        Agent {
+            provider: self.provider,
+            session,
+            tools: self.tools,
+            system: self.system,
+            effort: self.effort,
+            compact_at: self.compact_at,
+            window: self.window,
+            provider_id: self.provider_id,
+            provider_display: self.provider_display,
+            model_display: self.model_display,
+            plan: self.plan,
+            cfg: self.cfg,
+            cwd: self.cwd,
+            session_id: self.session_id,
+            log_dir: self.log_dir,
+        }
+    }
+}
+
+impl Agent {
+    pub fn new(cfg: &Config, cwd: &str, session_path: &Path) -> Result<Agent> {
+        let mut session = Session::open(
+            session_path,
+            cwd,
+            &cfg.model,
+            cfg.effort.as_deref().unwrap_or("auto"),
+        )?;
+        // 上次被中断可能留下没配对的工具调用，先补平再发请求。
+        session.repair_interrupted()?;
+        // panic 时会话文件要靠这两个信息才能接一条 notice。
+        crate::crash::install(session_path, session.last_seq());
+        let parts = AgentParts::build(cfg, &session, cwd)?;
+        Ok(parts.into_agent(session))
+    }
+
+    /// 把当前 Agent 切到另一条会话。
+    ///
+    /// 同一项目内走 `Session::switch_to`：只重命名文件，不重新拿锁；
+    /// 换项目时先建好新 Agent，再整体替换，旧项目的锁随旧 Agent 释放。
+    pub fn switch_to(&mut self, cfg: &Config, target: &Path) -> Result<()> {
+        let header = crate::session::read_header(target)?;
+        let same_project = crate::session::same_directory(self.session.path(), target);
+        if same_project {
+            self.session.switch_to(target)?;
+            let cwd = self.session.cwd().to_string();
+            self.session.repair_interrupted()?;
+            crate::crash::install(self.session.path(), self.session.last_seq());
+            let parts = AgentParts::build(cfg, &self.session, &cwd)?;
+            self.provider = parts.provider;
+            self.tools = parts.tools;
+            self.system = parts.system;
+            self.effort = parts.effort;
+            self.compact_at = parts.compact_at;
+            self.window = parts.window;
+            self.provider_id = parts.provider_id;
+            self.provider_display = parts.provider_display;
+            self.model_display = parts.model_display;
+            self.plan = parts.plan;
+            self.cfg = parts.cfg;
+            self.cwd = parts.cwd;
+            self.session_id = parts.session_id;
+            self.log_dir = parts.log_dir;
+            return Ok(());
+        }
+
+        // 另一个项目：归档会话先提升成该项目的活动文件，再整体建新 Agent。
+        let target = if target.file_name().and_then(|name| name.to_str()) == Some("session.jsonl") {
+            target.to_path_buf()
+        } else {
+            crate::session::promote_archive(target)?
+        };
+        let next = Agent::new(cfg, &header.cwd, &target)?;
+        let old = std::mem::replace(self, next);
+        drop(old);
+        Ok(())
+    }
+
+    /// 当前会话文件路径。
+    pub fn session_path(&self) -> &Path {
+        self.session.path()
+    }
+
+    /// 当前工作目录（工具根、系统提示、技能发现都用它）。
+    pub fn cwd(&self) -> &str {
+        &self.cwd
+    }
+
+    /// 当前路径上的消息，给网页。
+    pub fn web_messages(&self) -> Vec<crate::session::WebMessage> {
+        self.session.web_messages()
     }
 
     /// 当前生效的系统提示词：计划模式追加一段说明。
@@ -351,6 +454,9 @@ impl Agent {
                             ));
                         }
                         for (index, handle) in handles {
+                            // 子 agent 可能要跑几分钟；主线程 join 期间没有人发 Tick，
+                            // 底栏会一直停在同一帧。等它的时候照常每 50 毫秒空转一次。
+                            wait_for_subagent(&handle, on);
                             task_results[index] = Some(
                                 handle
                                     .join()
@@ -617,6 +723,14 @@ fn run_subagent(
     )
 }
 
+/// 等子 agent 结束期间继续发 Tick，让底栏的旋转帧与终端标题保持更新。
+fn wait_for_subagent<T>(handle: &std::thread::ScopedJoinHandle<'_, T>, on: &mut dyn FnMut(Event)) {
+    while !handle.is_finished() {
+        on(Event::Tick);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 fn finish_subagent(log_dir: &Path, call: &ToolCall, log: String, text: String) -> String {
     let path = log_dir.join(format!("task-{}.log", sanitize(&call.id)));
     let _ = std::fs::create_dir_all(log_dir);
@@ -683,6 +797,26 @@ fn failure_note(text: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn waiting_for_a_subagent_keeps_ticking() {
+        let mut ticks = 0;
+        std::thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                7
+            });
+            wait_for_subagent(&handle, &mut |event| {
+                if matches!(event, Event::Tick) {
+                    ticks += 1;
+                }
+            });
+            assert_eq!(handle.join().unwrap(), 7);
+        });
+        assert!(ticks >= 1, "等子 agent 时要继续发 Tick，实际 {ticks}");
+    }
+
     use super::failure_note;
 
     #[test]

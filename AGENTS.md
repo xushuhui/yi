@@ -1,6 +1,6 @@
 # Repository Guidelines
 
-`yi` 是单人使用的终端编程 agent：Rust 单二进制、单进程、行式界面，一个项目一条会话线。默认供应商 `opencode-go`（模型 `deepseek-v4.1-flash`），另一套是 DeepSeek 官方；九个工具（含只读子 agent 的 `task`、按密钥出现的 `web_search`）；不做记忆、多供应商抽象、更深层的子 agent、MCP、跨压缩边界的分支回退、审批沙箱。
+`yi` 是单人使用的终端编程 agent：Rust 单二进制、单进程、行式界面，同一时刻只有一条活动会话，可在项目间切换。默认供应商 `opencode-go`（模型 `deepseek-v4.1-flash`），另一套是 DeepSeek 官方；九个工具（含只读子 agent 的 `task`、按密钥出现的 `web_search`）；不做记忆、多供应商抽象、更深层的子 agent、MCP、跨压缩边界的分支回退、审批沙箱。
 
 模块职责、测试基建、运行环境等细节见 `docs/agents/codebase.md`；要对齐 omp 的界面或接口时看 `docs/agents/omp-internals.md`。
 
@@ -15,7 +15,7 @@
 ## 硬约束
 
 - 不要调整 `Tools::definitions()` 里的工具顺序；不要随意给请求体加字段（前者破坏缓存，后者可能被供应商 400）。顺序由 `tests/repo_rules.rs` 锁定。
-- 新增直接依赖要先问：上限 6 个，现在 5 个（`serde`、`serde_json`、`ureq`、`reedline`、`libc`）；`tests/repo_rules.rs` 数 `[dependencies]` 卡住上限。
+- 不限制直接依赖数量。判断标准是总成本：如果加一个依赖能把几百行手写代码变成几行，就加依赖；优先选同步、维护活跃、协议成熟的库。仍然不要引入异步运行时（tokio / async-std / smol 等）；`tests/repo_rules.rs` 会卡住这一类。
 - `bash` 不按命令名拦截（ADR-0016）：删除、提权之类的命令直接执行，没有 `[y/N]` 确认，也不要再加回来；计划模式的只读白名单保持不变。
 - 生产代码不 panic：`unwrap` / `expect` / `panic!` 只允许出现在 `#[cfg(test)]` 与 `tests/`。
 - 改了 `prompts/*.md` 必须重新 `cargo build` / `cargo install`（两个提示词是 `include_str!` 内嵌的）。
@@ -29,6 +29,7 @@
 cargo test                              # 全量
 cargo test --test tools                 # 单文件
 cargo test --test lsp lsp_finds_a_go_definition -- --nocapture
+cargo test --test web                     # 网页认证、列表与命令队列
 cargo clippy --all-targets              # 保持零警告
 cargo fmt
 cargo install --path . --root ~/.local --force --offline

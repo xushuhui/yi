@@ -139,6 +139,19 @@ pub enum Entry {
 }
 
 impl Entry {
+    fn timestamp(&self) -> u64 {
+        match self {
+            Entry::Message { timestamp, .. }
+            | Entry::EffortChange { timestamp, .. }
+            | Entry::ModelChange { timestamp, .. }
+            | Entry::PlanChange { timestamp, .. }
+            | Entry::Compaction { timestamp, .. }
+            | Entry::Rewind { timestamp, .. }
+            | Entry::Prompt { timestamp, .. }
+            | Entry::Notice { timestamp, .. } => *timestamp,
+        }
+    }
+
     fn seq(&self) -> u64 {
         match self {
             Entry::Message { seq, .. }
@@ -179,6 +192,230 @@ pub struct TreeNode {
 
 /// 上键能翻多少条历史。
 pub const HISTORY_LIMIT: usize = 200;
+
+/// 网页显示的一条消息。只保留正文和一行工具摘要，不带推理内容。
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WebMessage {
+    User { text: String },
+    Assistant { text: String },
+    Tool { name: String, detail: String },
+    Notice { text: String },
+}
+
+/// 会话列表的一行：不打开会话文件、不持锁。
+#[derive(Clone, Debug)]
+pub struct Summary {
+    pub path: PathBuf,
+    pub cwd: String,
+    pub title: String,
+    pub updated_ms: u64,
+    pub messages: usize,
+    pub locked: bool,
+    pub current: bool,
+}
+
+/// 只读第一行，拿会话头；给列表和切换用，不创建文件、不持锁。
+pub fn read_header(path: &Path) -> Result<Header> {
+    use std::io::BufRead;
+    let file = File::open(path)?;
+    let mut line = String::new();
+    std::io::BufReader::new(file).read_line(&mut line)?;
+    if line.trim().is_empty() {
+        return Err(Error::Config(format!("会话文件是空的：{}", path.display())));
+    }
+    serde_json::from_str(&line).map_err(Error::from)
+}
+
+/// 扫 `$YI_HOME/sessions` 下的所有会话文件，按最后活动时间倒序。
+///
+/// 只读，不拿排他锁：列表要能展示正在被另一个进程使用的会话，并标记出来。
+pub fn summaries(home: &Path, active: Option<&Path>) -> Vec<Summary> {
+    let root = home.join("sessions");
+    let Ok(projects) = std::fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for project in projects.flatten() {
+        let Ok(files) = std::fs::read_dir(project.path()) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let path = file.path();
+            if !is_session_file(&path) {
+                continue;
+            }
+            let Ok(header) = read_header(&path) else {
+                continue;
+            };
+            let is_current = active.is_some_and(|active| same_file(active, &path));
+            let (title, updated_ms, messages) = scan_contents(&path);
+            out.push(Summary {
+                path: path.clone(),
+                cwd: header.cwd,
+                title,
+                updated_ms: if updated_ms > 0 {
+                    updated_ms
+                } else {
+                    header.timestamp
+                },
+                messages,
+                locked: !is_current && file_is_locked(&path),
+                current: is_current,
+            });
+        }
+    }
+    out.sort_by_key(|item| std::cmp::Reverse(item.updated_ms));
+    out
+}
+
+/// 两个路径是否指向同一个文件；路径可能一个带 `/tmp`、一个带 `/private/tmp`。
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    a == b
+        || match (a.canonicalize(), b.canonicalize()) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+}
+
+/// 两个会话文件是否在同一个项目目录；路径可能一个带 `/tmp`、一个带 `/private/tmp`。
+pub fn same_directory(a: &Path, b: &Path) -> bool {
+    if let (Some(a), Some(b)) = (a.parent(), b.parent()) {
+        match (a.canonicalize(), b.canonicalize()) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => a == b,
+        }
+    } else {
+        false
+    }
+}
+
+/// 跨项目切换时，把目标项目的归档提升成 `session.jsonl`。
+/// 只做重命名；目标项目当前的文件先归档，失败时尽量回滚。
+pub fn promote_archive(target: &Path) -> Result<PathBuf> {
+    let Some(dir) = target.parent() else {
+        return Err(Error::Config("会话文件没有父目录".to_string()));
+    };
+    let active = dir.join("session.jsonl");
+    if same_file(target, &active) {
+        return Ok(active);
+    }
+    if !target.is_file() {
+        return Err(Error::Config(format!("会话不存在：{}", target.display())));
+    }
+    let target_file = File::open(target)?;
+    target_file
+        .try_lock()
+        .map_err(|e| Error::Config(format!("目标会话正被另一个 yi 使用（{e}）")))?;
+    drop(target_file);
+
+    let archived = if active.exists() {
+        let current = File::open(&active)?;
+        current
+            .try_lock()
+            .map_err(|e| Error::Config(format!("这个项目已经有 yi 在运行（{e}）")))?;
+        drop(current);
+        let archived = next_archive_path(dir);
+        std::fs::rename(&active, &archived)?;
+        Some(archived)
+    } else {
+        None
+    };
+
+    if let Err(err) = std::fs::rename(target, &active) {
+        if let Some(archived) = archived {
+            let _ = std::fs::rename(archived, &active);
+        }
+        return Err(err.into());
+    }
+    Ok(active)
+}
+
+fn next_archive_path(dir: &Path) -> PathBuf {
+    let seconds = now_ms() / 1000;
+    let mut candidate = dir.join(format!("session-{seconds}.jsonl"));
+    let mut n = 1;
+    while candidate.exists() {
+        candidate = dir.join(format!("session-{seconds}-{n}.jsonl"));
+        n += 1;
+    }
+    candidate
+}
+
+fn first_line(text: &str) -> String {
+    let line = text.lines().next().unwrap_or("").trim();
+    let mut out: String = line.chars().take(80).collect();
+    if line.chars().count() > 80 {
+        out.push('…');
+    }
+    out
+}
+
+fn is_session_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    name == "session.jsonl" || (name.starts_with("session-") && name.ends_with(".jsonl"))
+}
+
+fn file_is_locked(path: &Path) -> bool {
+    File::open(path)
+        .map(|file| file.try_lock().is_err())
+        .unwrap_or(true)
+}
+
+fn scan_contents(path: &Path) -> (String, u64, usize) {
+    use std::io::BufRead;
+    let Ok(file) = File::open(path) else {
+        return ("（读不到会话）".to_string(), 0, 0);
+    };
+    let mut lines = std::io::BufReader::new(file).lines();
+    let mut typed = None;
+    let mut first_user = None;
+    let mut updated = 0;
+    let mut messages = 0;
+    for line in lines.by_ref().skip(1).flatten() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_str::<Entry>(&line) else {
+            continue;
+        };
+        updated = updated.max(entry.timestamp());
+        match entry {
+            Entry::Prompt { text, .. } if typed.is_none() => typed = Some(text),
+            Entry::Message { message, .. } => {
+                messages += 1;
+                if first_user.is_none()
+                    && let Message::User { content } = &message
+                    && !content.starts_with("[后台作业 ")
+                {
+                    first_user = Some(content.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut title = match (typed, first_user) {
+        // `/help`、`/tree` 这类命令不是会话标题；优先用真正的用户消息。
+        (Some(text), _) if !text.starts_with('/') => text,
+        (_, Some(text)) => text,
+        (Some(text), None) => text,
+        (None, None) => String::new(),
+    };
+    title = title.lines().next().unwrap_or("").trim().to_string();
+    if title.is_empty() {
+        title = "（空会话）".to_string();
+    }
+    if title.chars().count() > 60 {
+        title = title.chars().take(60).collect::<String>() + "…";
+    }
+    (title, updated, messages)
+}
 
 /// 一条会话 = 一个追加写的 JSONL 文件 + 进程持有的排他锁。
 pub struct Session {
@@ -275,6 +512,109 @@ impl Session {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// 会话头里的工作目录；网页列表和切换都靠它。
+    pub fn cwd(&self) -> &str {
+        &self.header.cwd
+    }
+
+    /// 把当前活动文件改名归档，再把 `target` 换到活动文件的位置。
+    /// 只用重命名，不删除；失败时把两边都放回原样。
+    pub fn switch_to(&mut self, target: &Path) -> Result<()> {
+        if same_file(target, &self.path) {
+            return Ok(());
+        }
+        let same_dir = same_directory(target, &self.path);
+        if !same_dir {
+            return Err(Error::Config(
+                "只能把同一项目的会话换到活动位置".to_string(),
+            ));
+        }
+        let header = read_header(target)?;
+        // 目标可能是另一个进程正在写的归档（很少见）：先确认能拿锁。
+        let target_file = File::open(target)?;
+        target_file
+            .try_lock()
+            .map_err(|e| Error::Config(format!("目标会话正被另一个 yi 使用（{e}）")))?;
+        drop(target_file);
+
+        let Some(dir) = self.path.parent() else {
+            return Err(Error::Config("会话文件没有父目录".to_string()));
+        };
+        let archived = next_archive_path(dir);
+        std::fs::rename(&self.path, &archived)?;
+        if let Err(err) = std::fs::rename(target, &self.path) {
+            // 目标没换过来：把当前文件放回活动位置，保持可继续使用。
+            let _ = std::fs::rename(&archived, &self.path);
+            return Err(err.into());
+        }
+        match Session::open(&self.path, &header.cwd, &header.model, &header.effort) {
+            Ok(session) => {
+                // 旧文件句柄随赋值丢弃，锁留在它已经改名后的归档文件上。
+                *self = session;
+                Ok(())
+            }
+            Err(err) => {
+                // 新文件打不开：把目标送回归档位置，把原活动文件换回来。
+                let _ = std::fs::rename(&self.path, target);
+                let _ = std::fs::rename(&archived, &self.path);
+                Err(err)
+            }
+        }
+    }
+
+    /// 当前路径上的消息，给网页看；工具只保留名字和一行参数。
+    pub fn web_messages(&self) -> Vec<WebMessage> {
+        let boundary = self.boundary();
+        let mut out = Vec::new();
+        let mut typed = None;
+        for index in self.active_path() {
+            let entry = &self.entries[index];
+            if entry.seq() <= boundary {
+                continue;
+            }
+            match entry {
+                Entry::Prompt { text, .. } => typed = Some(text.clone()),
+                Entry::Message { message, .. } => match message {
+                    Message::User { content } => {
+                        if content.starts_with("[后台作业 ") {
+                            continue;
+                        }
+                        out.push(WebMessage::User {
+                            text: typed.take().unwrap_or_else(|| content.clone()),
+                        });
+                    }
+                    Message::Assistant {
+                        content,
+                        tool_calls,
+                        ..
+                    } => {
+                        if !content.trim().is_empty() {
+                            out.push(WebMessage::Assistant {
+                                text: content.clone(),
+                            });
+                        }
+                        for call in tool_calls {
+                            out.push(WebMessage::Tool {
+                                name: call.name.clone(),
+                                detail: first_line(&call.arguments),
+                            });
+                        }
+                    }
+                    Message::Tool { .. } | Message::Image { .. } => {}
+                },
+                Entry::Notice { text, .. } => {
+                    out.push(WebMessage::Notice { text: text.clone() });
+                }
+                Entry::EffortChange { .. }
+                | Entry::ModelChange { .. }
+                | Entry::PlanChange { .. }
+                | Entry::Compaction { .. }
+                | Entry::Rewind { .. } => {}
+            }
+        }
+        out
     }
 
     /// 最近一次生效的推理强度；`None` 表示 auto。
@@ -1103,6 +1443,107 @@ mod tests {
             name: "read".to_string(),
             arguments: "{}".to_string(),
         }
+    }
+
+    fn temp_home(tag: &str) -> PathBuf {
+        let home = std::env::temp_dir().join(format!("yi-home-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("sessions/proj")).expect("建项目目录");
+        home
+    }
+
+    #[test]
+    fn summaries_show_the_first_typed_line_and_archived_sessions() {
+        let home = temp_home("summaries");
+        let dir = home.join("sessions/proj");
+        let active = dir.join("session.jsonl");
+        let archived = dir.join("session-1.jsonl");
+        let mut first = Session::open(&active, "/tmp/proj", "m", "auto").expect("开活动会话");
+        first.append_user("第一句话\n第二行").expect("记用户");
+        first
+            .append_assistant("回答".into(), None, vec![], Usage::default())
+            .expect("记回答");
+        drop(first);
+        let mut old = Session::open(&archived, "/tmp/proj", "m", "auto").expect("开归档");
+        old.append_user("旧会话").expect("记旧话");
+        drop(old);
+
+        let list = summaries(&home, Some(&active));
+        assert_eq!(list.len(), 2, "{list:?}");
+        assert!(list.iter().any(|item| item.title == "第一句话"));
+        assert!(list.iter().any(|item| item.title == "旧会话"));
+        assert!(list.iter().any(|item| item.current), "活动会话要标出来");
+    }
+
+    #[test]
+    fn a_slash_command_does_not_become_the_session_title() {
+        let home = temp_home("title");
+        let path = home.join("sessions/proj/session.jsonl");
+        let mut session = Session::open(&path, "/tmp/proj", "m", "auto").expect("开");
+        session.append_prompt("/help").expect("记命令");
+        session.append_prompt("真正的问题").expect("记原文");
+        session.append_user("真正的问题").expect("记用户");
+        drop(session);
+        let list = summaries(&home, None);
+        assert_eq!(list[0].title, "真正的问题");
+    }
+
+    #[test]
+    fn switching_to_an_archive_preserves_both_histories() {
+        let home = temp_home("switch");
+        let dir = home.join("sessions/proj");
+        let active_path = dir.join("session.jsonl");
+        let archive_path = dir.join("session-1.jsonl");
+        let mut active = Session::open(&active_path, "/tmp/proj", "m", "auto").expect("开活动");
+        active.append_user("当前").expect("记当前");
+        let mut archive = Session::open(&archive_path, "/tmp/proj", "m", "auto").expect("开归档");
+        archive.append_user("归档").expect("记归档");
+        drop(archive);
+
+        active.switch_to(&archive_path).expect("切到归档");
+        let now = std::fs::read_to_string(&active_path).expect("读活动");
+        assert!(now.contains("归档"), "活动会话应该是选中的归档：{now}");
+        let older = std::fs::read_dir(&dir)
+            .expect("列目录")
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("session-"))
+            .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+            .collect::<Vec<_>>();
+        assert!(
+            older.iter().any(|text| text.contains("当前")),
+            "原活动会话必须还在某个归档里：{older:?}"
+        );
+    }
+
+    #[test]
+    fn web_messages_follow_the_current_path_and_skip_reasoning() {
+        let mut session = temp_session("web-messages");
+        session.append_prompt("/skill:demo 看看").expect("记原文");
+        session.append_user("展开后的正文").expect("记用户");
+        session
+            .append_assistant(
+                "回答".into(),
+                Some("思考过程".into()),
+                vec![call("a")],
+                Usage::default(),
+            )
+            .expect("记回答");
+        let messages = session.web_messages();
+        assert_eq!(
+            messages,
+            vec![
+                WebMessage::User {
+                    text: "/skill:demo 看看".into()
+                },
+                WebMessage::Assistant {
+                    text: "回答".into()
+                },
+                WebMessage::Tool {
+                    name: "read".into(),
+                    detail: "{}".into()
+                }
+            ]
+        );
     }
 
     #[test]

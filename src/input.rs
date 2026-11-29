@@ -7,6 +7,8 @@
 //! 的事，读完之后做什么是 `main` 的事。
 
 use std::borrow::Cow;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use reedline::{
     Completer, CompletionResult, DescriptionMode, EditCommand, Emacs, FileBackedHistory, History,
@@ -29,12 +31,16 @@ pub enum Action {
     Interrupted,
     /// Ctrl-D 或输入结束：该退出了。
     Eof,
+    /// 外部线程要求停一下：带回当前输入缓冲区，交还主循环处理网页命令。
+    ExternalBreak(String),
 }
 
 pub struct Input {
     editor: Reedline,
     /// 计划模式当前状态：Shift+Tab 切换后立刻改写提示符，不用等下一轮。
     planned: bool,
+    /// 网页命令到达时置位，让 `read_line` 带着缓冲区返回主循环。
+    break_signal: Arc<AtomicBool>,
 }
 
 impl Input {
@@ -44,6 +50,7 @@ impl Input {
         prompts: Vec<String>,
         planned: bool,
         idle: Option<Box<dyn FnMut() + Send>>,
+        break_signal: Arc<AtomicBool>,
     ) -> Result<Input> {
         let mut history = FileBackedHistory::new(200)
             .map_err(|err| Error::Config(format!("初始化历史失败：{err}")))?;
@@ -74,17 +81,28 @@ impl Input {
             .with_edit_mode(Box::new(Emacs::new(keys)))
             // 多行粘贴必须整段进缓冲区，按一次回车作为一个消息提交；不打开时
             // 终端按普通字符发换行，第一行就被当成回车提交，其余掉进草稿。
-            .use_bracketed_paste(true);
+            .use_bracketed_paste(true)
+            .with_break_signal(break_signal.clone());
 
-        // 有常驻底栏时借用 reedline 的空闲回调：它在每次画完提示符后立刻调用，
+        // 每 200 毫秒醒一次：网页命令靠 break_signal 打断阻塞读，没有这个轮询，
+        // 空闲时会一直等到键盘输入。底栏的空闲回调也搭这趟车。
+        editor = editor.with_poll_interval(std::time::Duration::from_millis(200));
+        // 有常驻底栏时借用空闲回调：它在每次画完提示符后立刻调用，
         // 正好用来补回被 `ESC[J` 擦掉的底栏。
         if let Some(callback) = idle {
-            editor = editor
-                .with_poll_interval(std::time::Duration::from_millis(200))
-                .with_idle_callback(callback);
+            editor = editor.with_idle_callback(callback);
         }
 
-        Ok(Input { editor, planned })
+        Ok(Input {
+            editor,
+            planned,
+            break_signal,
+        })
+    }
+
+    /// 给网页线程用：置位后，下一次空闲轮询会让 `read_line` 返回缓冲区。
+    pub fn break_signal(&self) -> Arc<AtomicBool> {
+        self.break_signal.clone()
     }
 
     /// 命令行走过 `/plan` 之后把提示符同步过来。
@@ -112,7 +130,14 @@ impl Input {
                         self.planned = toggle_plan();
                     }
                 }
-                // 断线、外部中断之类：当作放弃这一行，不留残缺状态。
+                // 网页命令：把缓冲区原样带回，主循环处理完再放回输入行。
+                // ExternalBreak 不会清缓冲区；这里先清，避免下次 read 再插入
+                // 一遍 `draft` 造成重复。
+                Ok(Signal::ExternalBreak(buffer)) => {
+                    self.editor.run_edit_commands(&[EditCommand::Clear]);
+                    return Ok(Action::ExternalBreak(buffer));
+                }
+                // 断线、其它外部中断：当作放弃这一行，不留残缺状态。
                 Ok(_) => return Ok(Action::Interrupted),
                 Err(err) => return Err(Error::Config(format!("读输入失败：{err}"))),
             }

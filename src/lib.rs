@@ -23,6 +23,7 @@ pub mod session;
 pub mod skills;
 pub mod status_bar;
 pub mod tools;
+pub mod web;
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 

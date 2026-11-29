@@ -3,8 +3,8 @@
 //! 为什么不是另起一条打印行：行式输出里它会随内容滚走，做不到“常驻”。
 //! 这里只占用最后一行，内容仍在上面原生滚动，复制、搜索、滚轮都不受影响。
 //!
-//! 工作标记照 omp：空闲是 `yi`，一轮进行中是旋转帧 + 本轮耗时（`⠋ 12s`），
-//! 其余字段照常显示。见 ADR-0021。
+//! 工作标记照 omp：空闲是 `yi`，一轮进行中是旋转帧（`⠋`），其余字段照常
+//! 显示。见 ADR-0021。
 //!
 //! 行编辑器在每次读一行时会从光标处清到屏幕底部（`ESC[J`），把底栏一起擦掉。
 //! 所以底栏状态放在 `Arc<Mutex<..>>` 里，主流程和 reedline 的空闲回调共用一个
@@ -222,22 +222,9 @@ fn marker(state: &State, theme: &Theme) -> (String, &'static str) {
     match state.working_since {
         None => ("yi".to_string(), theme.muted),
         Some(since) => {
-            let elapsed = since.elapsed();
-            let frame = FRAMES[(elapsed.as_millis() as usize / 100) % FRAMES.len()];
-            (format!("{frame} {}", timer(elapsed)), theme.heading)
+            let frame = FRAMES[(since.elapsed().as_millis() as usize / 100) % FRAMES.len()];
+            (frame.to_string(), theme.heading)
         }
-    }
-}
-
-/// 本轮耗时，照 omp 的粒度：不足一分钟按秒，之后按分钟、按小时（封顶 99h）。
-fn timer(elapsed: Duration) -> String {
-    let seconds = elapsed.as_secs();
-    if seconds < 60 {
-        format!("{seconds}s")
-    } else if seconds < 3600 {
-        format!("{}m", seconds / 60)
-    } else {
-        format!("{}h", (seconds / 3600).min(99))
     }
 }
 
@@ -263,13 +250,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_timer_switches_units_at_omp_thresholds() {
-        assert_eq!(timer(Duration::from_secs(0)), "0s");
-        assert_eq!(timer(Duration::from_secs(59)), "59s");
-        assert_eq!(timer(Duration::from_secs(60)), "1m");
-        assert_eq!(timer(Duration::from_secs(3599)), "59m");
-        assert_eq!(timer(Duration::from_secs(3600)), "1h");
-        assert_eq!(timer(Duration::from_secs(200 * 3600)), "99h");
+    fn the_working_marker_is_only_the_spinner() {
+        let bar = BottomBar::new(false);
+        let mut state = bar.lock();
+        assert_eq!(marker(&state, &render::DRACULA).0, "yi");
+        state.working_since = Some(Instant::now());
+        let working = marker(&state, &render::DRACULA).0;
+        assert_eq!(working.chars().count(), 1, "{working:?}");
+        assert!(
+            FRAMES.contains(&working.chars().next().unwrap()),
+            "{working:?}"
+        );
     }
 
     #[test]

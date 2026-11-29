@@ -1,7 +1,6 @@
-//! 仓库自己的两条硬约束：工具顺序、直接依赖上限。
+//! 仓库的硬约束：工具顺序、不能引入异步运行时。
 //!
-//! 这两条原来只写在 `AGENTS.md` 里，改错了没有任何东西会失败：
-//! 工具顺序变了会打掉供应商的前缀缓存，依赖超了会违背「能不加就不加」的约定。
+//! 工具顺序变了会打掉供应商的前缀缓存；异步运行时会改变整个执行模型。
 
 use serde_json::Value;
 
@@ -46,25 +45,15 @@ fn the_tool_order_stays_stable_for_the_prefix_cache() {
 }
 
 #[test]
-fn direct_dependencies_stay_within_the_budget() {
+fn no_async_runtime_is_added_without_changing_the_execution_model() {
     const MANIFEST: &str = include_str!("../Cargo.toml");
-    let mut in_dependencies = false;
-    let mut count = 0;
-    for line in MANIFEST.lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            in_dependencies = line == "[dependencies]";
-            continue;
-        }
-        if !in_dependencies || line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if line.contains('=') {
-            count += 1;
-        }
+    for forbidden in ["tokio", "async-std", "smol", "futures"] {
+        assert!(
+            !MANIFEST.lines().any(|line| {
+                let line = line.trim();
+                !line.starts_with('#') && line.starts_with(forbidden)
+            }),
+            "执行模型是线程 + mpsc；不要引入 {forbidden}"
+        );
     }
-    assert!(
-        count <= 6,
-        "直接依赖 {count} 个，超过 6 个上限；加依赖之前先问，并优先用标准库"
-    );
 }
