@@ -9,9 +9,9 @@
 | `src/main.rs` | 薄壳：参数、启动与重放、输入循环、斜杠命令、底栏与回退页脚、图片路径识别 |
 | `src/input.rs` | `reedline` 行编辑：历史、原地补全菜单、`Shift+Tab` 计划模式、`Ctrl-G` 挂图标记、多行粘贴整段提交；底栏借它的空闲回调补画 |
 | `src/status_bar.rs` | 最后一行常驻底栏：`DECSTBM` 滚动区域、旋转帧、页脚字段、共享句柄给空闲回调补画 |
-| `src/web.rs` | `--web` 的 HTTP 服务：令牌与 Cookie、会话列表、切换命令队列、快照轮询、二维码 |
+| `src/web.rs` | `/web` 的 HTTP 服务：令牌与 Cookie、会话列表、切换命令队列、快照轮询、二维码 |
 | `src/web.html` | 内嵌的手机单页：会话列表、详情、输入框、停止；原生 JS，无前端构建 |
-| `src/agent.rs` | 一轮对话的编排：循环、工具分发、连续失败检测、压缩触发 |
+| `src/agent.rs` | 一轮对话的编排：循环、工具分发、连续失败检测、压缩触发、`/handoff` 文档生成与原地压缩 |
 | `src/provider.rs` | OpenAI 兼容的 HTTP/SSE 客户端；请求体、重试、用量解析、`x-opencode-session` 头 |
 | `src/session.rs` | JSONL 会话：追加、父链与当前路径、`/tree` 分支与回退、上下文重建、压缩规划、中断修复、`/new` 归档；网页用的只读摘要、归档提升与切换 |
 | `src/tools.rs` | 九个工具与 JSON Schema；锚点快照、bash 日志与进程组；子 agent 的只读工具集 |
@@ -70,7 +70,7 @@ main::run
 
 - 平台：macOS / Linux（`src/tools.rs` 用了 `std::os::unix::process::CommandExt`），不支持 Windows。
 - Rust 1.89+（会话文件锁用到 `File::try_lock`）；edition 2024。
-- 外部命令：`rg`（`grep` / `glob` 必需）、`/bin/sh`；可选 `bat`、`gopls`、`phpantom_lsp`、`rust-analyzer`、`git`，macOS 上 `osascript` 用于 `Ctrl-G` 剪贴板图片（缺失时只影响挂图）；`--web` 不需要额外程序，外出时可用外部 `cloudflared` 提供 HTTPS。
+- 外部命令：`rg`（`grep` / `glob` 必需）、`/bin/sh`；可选 `bat`、`gopls`、`phpantom_lsp`、`rust-analyzer`、`git`，macOS 上 `osascript` 用于 `Ctrl-G` 剪贴板图片（缺失时只影响挂图）；`/web` 不需要额外程序，外出时可用外部 `cloudflared` 提供 HTTPS。
 - 环境变量：`YI_HOME`（默认 `~/.yi`）、`OPENCODE_API_KEY` / `DEEPSEEK_API_KEY`、`YI_PROXY_<供应商>` → `YI_PROXY`（不读通用 `HTTPS_PROXY` / `ALL_PROXY`）、`NO_COLOR`。配置文件里的 `api_key` 会被忽略。
 - 数据目录：`~/.yi/sessions/<编码路径>/session.jsonl`；同一项目只允许一个实例（文件锁）。
 
@@ -81,4 +81,4 @@ main::run
 - `docs/adr/`：决定记录，编号递增；推翻旧决定时在新 ADR 里声明，并在旧条目上标注取代。
 - `docs/dev-notes.md`：为什么这样设计 + 踩过的坑。
 - `GLOSSARY.md`：领域词汇，写文档与命名时用它，不用 `_Avoid_` 里的同义词。
-- `prompts/`：`system.md` 与 `compaction.md`，编译期内嵌。
+- `prompts/`：`system.md`、`compaction.md` 与 `handoff.md`，编译期内嵌。

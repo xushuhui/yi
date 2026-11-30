@@ -102,11 +102,23 @@ impl WebServer {
             self.port
         );
         match QrCode::encode_text(&self.url, QrCodeEcc::Medium) {
-            // 二维码要深色模块、浅色底；终端默认是浅字深底，整体反色才扫得动。
-            Ok(qr) if std::io::stdout().is_terminal() => {
-                print!("\x1b[30;47m{}\x1b[0m", render_qr(&qr));
+            Ok(qr) => {
+                let rows = qr_rows(&qr);
+                if std::io::stdout().is_terminal() {
+                    // 二维码要深色模块、浅色底；终端默认是浅字深底，整体反色才扫得动。
+                    // 每行补一个重置和 `ESC[K`：只写二维码宽度会留下这一行右侧的旧文字。
+                    println!();
+                    for row in rows {
+                        // 先清整行再画：否则二维码只覆盖左侧，行尾会露出上一屏的文字。
+                        println!("\x1b[2K\x1b[30;47m{row}\x1b[0m\x1b[K");
+                    }
+                    println!();
+                } else {
+                    for row in rows {
+                        println!("{row}");
+                    }
+                }
             }
-            Ok(qr) => print!("{}", render_qr(&qr)),
             Err(err) => println!("（二维码生成失败：{err}；直接打开上面的网址即可）"),
         }
     }
@@ -649,17 +661,18 @@ fn lan_ip() -> String {
         .unwrap_or_else(|| "127.0.0.1".to_string())
 }
 
-fn render_qr(qr: &QrCode) -> String {
+fn qr_rows(qr: &QrCode) -> Vec<String> {
     let border = 2;
     let size = qr.size();
-    let mut out = String::new();
+    let mut rows = Vec::new();
     let mut y = -border;
     while y < size + border {
+        let mut row = String::new();
         let mut x = -border;
         while x < size + border {
             let top = module(qr, x, y);
             let bottom = module(qr, x, y + 1);
-            out.push(match (top, bottom) {
+            row.push(match (top, bottom) {
                 (true, true) => '█',
                 (true, false) => '▀',
                 (false, true) => '▄',
@@ -667,10 +680,10 @@ fn render_qr(qr: &QrCode) -> String {
             });
             x += 1;
         }
-        out.push('\n');
+        rows.push(row);
         y += 2;
     }
-    out
+    rows
 }
 
 fn module(qr: &QrCode, x: i32, y: i32) -> bool {

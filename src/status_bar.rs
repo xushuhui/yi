@@ -8,20 +8,17 @@
 //!
 //! 行编辑器在每次读一行时会从光标处清到屏幕底部（`ESC[J`），把底栏一起擦掉。
 //! 所以底栏状态放在 `Arc<Mutex<..>>` 里，主流程和 reedline 的空闲回调共用一个
-//! 句柄：每行开始前标脏，回调在编辑器画完提示符后立刻补回来；菜单之类再次擦掉
-//! 的，最多 300 毫秒后也会被下一次回调补齐。
+//! 句柄：编辑器每次画完提示符，回调都无条件补画一次。不能等「脏了再画」或
+//! 定时兜底——打字时每次按键都会擦掉底栏，等下一轮再画就会看见它一阵阵消失。
 
 use std::io::{self, IsTerminal, Write};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::render::{self, Theme};
 
 /// 与标题转圈共用的一套盲文帧，也是 omp 的 activity 帧。
 const FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-
-/// 空闲回调的兜底重绘间隔：菜单把底栏擦掉后，最多这么久补回来。
-const IDLE_REPAINT: Duration = Duration::from_millis(300);
 
 /// 常驻底部的一行。克隆出去的句柄与主流程共享同一份状态。
 #[derive(Clone)]
@@ -38,8 +35,6 @@ struct State {
     last: Option<(u64, u64)>,
     region_set: bool,
     finished: bool,
-    dirty: bool,
-    last_idle: Instant,
 }
 
 impl BottomBar {
@@ -55,8 +50,6 @@ impl BottomBar {
                 last: None,
                 region_set: false,
                 finished: false,
-                dirty: true,
-                last_idle: Instant::now(),
             })),
         }
     }
@@ -67,11 +60,6 @@ impl BottomBar {
 
     pub fn set_content(&self, content: String) {
         self.lock().content = content;
-    }
-
-    /// 编辑器要画提示符了：下一次空闲回调立刻把底栏补回来。
-    pub fn mark_dirty(&self) {
-        self.lock().dirty = true;
     }
 
     pub fn setup(&self, theme: &Theme) -> String {
@@ -110,25 +98,12 @@ impl BottomBar {
         self.draw(theme)
     }
 
-    /// reedline 的空闲回调：标脏、窗口改大小、或超过 300 毫秒就重画一次。
+    /// reedline 的空闲回调：编辑器每次重画提示符都会从光标处清到屏幕底部，
+    /// 底栏因此被擦掉；这里无条件补回来，不能等 300 毫秒兜底，否则打字时
+    /// 底栏会一阵一阵地空掉。
     pub fn idle(&self, theme: &Theme) -> String {
-        let paint = {
-            let state = self.lock();
-            if !state.enabled {
-                return String::new();
-            }
-            // 窗口在空闲时被改大小，没有按键也会走到这里：顺手重设边距。
-            let resized =
-                size().is_some_and(|(rows, cols)| rows != state.rows || cols != state.cols);
-            state.dirty || resized || state.last_idle.elapsed() >= IDLE_REPAINT
-        };
-        if !paint {
+        if !self.lock().enabled {
             return String::new();
-        }
-        {
-            let mut state = self.lock();
-            state.dirty = false;
-            state.last_idle = Instant::now();
         }
         self.draw(theme)
     }

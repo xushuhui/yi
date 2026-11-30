@@ -162,6 +162,9 @@ fn send_with_retry(
 ) -> Result<ureq::http::Response<ureq::Body>> {
     let delays = [1u64, 2, 4];
     for attempt in 0..=delays.len() {
+        if crate::cancel::requested() {
+            return Err(Error::Cancelled);
+        }
         let sent = agent
             .post(url)
             .header("Authorization", &format!("Bearer {api_key}"))
@@ -182,14 +185,14 @@ fn send_with_retry(
                     .unwrap_or_else(|_| String::new());
                 let retryable = code == 429 || (500..600).contains(&code);
                 if retryable && attempt < delays.len() {
-                    std::thread::sleep(Duration::from_secs(delays[attempt]));
+                    sleep_or_cancel(delays[attempt])?;
                     continue;
                 }
                 return Err(Error::Api(format!("HTTP {code}：{}", truncate(&text, 800))));
             }
             Err(e) => {
                 if attempt < delays.len() {
-                    std::thread::sleep(Duration::from_secs(delays[attempt]));
+                    sleep_or_cancel(delays[attempt])?;
                     continue;
                 }
                 return Err(Error::Http(e.to_string()));
@@ -197,6 +200,21 @@ fn send_with_retry(
         }
     }
     Err(Error::Http("重试三次仍失败".to_string()))
+}
+
+/// 重试退避等待：按 100ms 分段检查取消标志，避免取消后工作线程长时间滞留并持有请求体。
+fn sleep_or_cancel(secs: u64) -> Result<()> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+    while std::time::Instant::now() < deadline {
+        if crate::cancel::requested() {
+            return Err(Error::Cancelled);
+        }
+        let step = deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .min(Duration::from_millis(100));
+        std::thread::sleep(step);
+    }
+    Ok(())
 }
 
 /// 一次性请求的请求体：system 与历史原样照抄主请求，指令只追加在最后。

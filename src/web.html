@@ -112,7 +112,7 @@ async function api(path, options = {}) {
   let data = null;
   try { data = await response.json(); } catch (_) {}
   if (!response.ok) {
-    if (response.status === 401) showToken('需要令牌。终端里 yi --web 会打印。');
+    if (response.status === 401) showToken('需要令牌。终端里输入 /web 会打印。');
     throw new ApiError(response.status, (data && data.error) || ('HTTP ' + response.status));
   }
   return data;

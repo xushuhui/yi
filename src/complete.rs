@@ -18,6 +18,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/effort", "设置推理强度：auto / low / high / max"),
     ("/switch", "切换供应商与模型：opencode-go / deepseek"),
     ("/tree", "查看会话岔路；/tree <序号> 回到某条消息之前"),
+    ("/handoff", "生成交接文档并压缩当前会话"),
     ("/skill:", "调用一个技能：/skill:<名字> [要求]"),
 ];
 

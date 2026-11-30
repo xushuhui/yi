@@ -40,6 +40,9 @@ const SEARCH_DEFAULT_COUNT: u64 = 5;
 const SEARCH_MAX_COUNT: u64 = 10;
 const SEARCH_SUMMARY_CHARS: usize = 500;
 const GLOB_LIMIT: usize = 200;
+/// 最多记住这么多份文件快照，超出时淘汰最久未用的条目。
+/// SIMPLIFICATION: 线性扫描找最旧时间戳；上限 256，扫描微秒级，不必引 LRU 依赖。
+const MAX_SNAPSHOTS: usize = 256;
 /// 工具执行的结果；图片要作为消息附带，不能塞进文本结果里。
 pub enum Outcome {
     Text(String),
@@ -50,12 +53,14 @@ pub enum Outcome {
 pub struct Snapshot {
     tag: String,
     seen: BTreeSet<usize>,
+    last_used: u64,
 }
 
 pub struct Tools {
     root: PathBuf,
     log_dir: PathBuf,
     snapshots: HashMap<PathBuf, Snapshot>,
+    snapshot_seq: u64,
     log_seq: u64,
     lsp: Lsp,
     /// 计划模式：工作树只读。拦 write/edit，bash 只放行只读命令。
@@ -83,11 +88,18 @@ impl Tools {
             root,
             log_dir,
             snapshots: HashMap::new(),
+            snapshot_seq: 0,
             log_seq: 0,
             lsp: Lsp::new(gopls, phpantom, rust_analyzer),
             plan: false,
             search: None,
         }
+    }
+
+    /// `/new` 开新会话时清掉旧会话的锚点快照，释放内存。
+    pub fn clear_snapshots(&mut self) {
+        self.snapshots.clear();
+        self.snapshots.shrink_to_fit();
     }
 
     /// 配上搜索接口；不调用就一直隐藏 `web_search`。
@@ -766,7 +778,10 @@ impl Tools {
     }
 
     /// 记录快照：同一份内容（锚点相同）时把新看到的行并进去，不同才替换。
+    /// 超过 [`MAX_SNAPSHOTS`] 时淘汰最久未用的一条，防止长会话内存无界增长。
     fn record_snapshot(&mut self, path: PathBuf, tag: String, seen: BTreeSet<usize>) {
+        self.snapshot_seq += 1;
+        let last_used = self.snapshot_seq;
         let merged = self
             .snapshots
             .get(&path)
@@ -777,7 +792,25 @@ impl Tools {
                 merged
             });
         let seen = merged.unwrap_or(seen);
-        self.snapshots.insert(path, Snapshot { tag, seen });
+        self.snapshots.insert(
+            path,
+            Snapshot {
+                tag,
+                seen,
+                last_used,
+            },
+        );
+        while self.snapshots.len() > MAX_SNAPSHOTS {
+            let Some(oldest) = self
+                .snapshots
+                .iter()
+                .min_by_key(|(_, snap)| snap.last_used)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            self.snapshots.remove(&oldest);
+        }
     }
 
     fn bash(&mut self, args: &Value, on: &mut dyn FnMut(Event)) -> String {
@@ -858,9 +891,7 @@ impl Tools {
             let label = match jobs::register(&command, pid) {
                 Ok(label) => label,
                 Err(err) => {
-                    signal_group(pid, libc::SIGTERM);
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate_group(pid, &mut child);
                     return format!("ERROR: {err}");
                 }
             };
@@ -920,10 +951,8 @@ impl Tools {
         loop {
             // 只有前台才响应 Ctrl-C：后台命令是用户明确放走的，不该被这一轮连坐。
             if tick.is_some() && crate::cancel::check() {
-                // 用户要中断：按进程组杀，避免只杀掉 sh 留下子进程。
-                signal_group(pid, libc::SIGTERM);
-                let _ = child.kill();
-                let _ = child.wait();
+                // 用户要中断：按进程组杀，补 SIGKILL 防孙进程忽略 TERM 导致读线程与管道泄漏。
+                terminate_group(pid, &mut child);
                 return "ERROR: 已取消这条命令".to_string();
             }
             match child.try_wait() {
@@ -1648,6 +1677,18 @@ fn signal_group(pgid: u32, signal: libc::c_int) {
     }
 }
 
+/// 终止整个进程组并回收子进程：先 TERM 给机会收尾，短等后补 KILL，
+/// 防止忽略 TERM 的孙进程继续占着管道写端导致读线程与日志 FD 泄漏。
+fn terminate_group(pgid: u32, child: &mut std::process::Child) {
+    signal_group(pgid, libc::SIGTERM);
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    signal_group(pgid, libc::SIGKILL);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn push_tail(tail: &Arc<Mutex<Vec<u8>>>, data: &[u8]) {
     const TAIL: usize = 50 * 1024;
     let Ok(mut guard) = tail.lock() else {
@@ -1998,5 +2039,31 @@ mod tests {
             &mut |_| {},
         );
         assert!(out.contains("还在项目根"), "{out}");
+    }
+
+    #[test]
+    fn snapshots_evict_the_oldest_entries_beyond_the_cap() {
+        let root = std::env::temp_dir().join("yi-snap-cap");
+        let mut tools = tools(&root);
+        for index in 0..(MAX_SNAPSHOTS + 10) {
+            tools.record_snapshot(
+                root.join(format!("f{index}.txt")),
+                "ABCD".to_string(),
+                BTreeSet::from([1]),
+            );
+        }
+        assert_eq!(tools.snapshots.len(), MAX_SNAPSHOTS);
+        assert!(
+            !tools.snapshots.contains_key(&root.join("f0.txt")),
+            "最旧的快照应当被淘汰"
+        );
+        assert!(
+            tools
+                .snapshots
+                .contains_key(&root.join(format!("f{}.txt", MAX_SNAPSHOTS + 9))),
+            "最新的快照应当保留"
+        );
+        tools.clear_snapshots();
+        assert!(tools.snapshots.is_empty());
     }
 }

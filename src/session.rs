@@ -734,14 +734,24 @@ impl Session {
 
     /// 压缩之后丢掉边界之前的正文：历史仍留在文件里，但不再占内存。
     ///
-    /// 用户消息和 prompt 原文保留——`/tree` 要用它们显示旧分支；
-    /// assistant 的正文、推理、工具调用和工具结果都清空，它们本来就不在上下文里。
+    /// 用户消息只留给 `/tree` 预览（超长原文截成预览，后台作业回灌直接释放）；
+    /// assistant 的正文、推理、工具调用、工具结果以及已被取代的旧压缩摘要都清空。
     fn trim_compacted(&mut self) {
         let boundary = self.boundary();
         if boundary == 0 {
             return;
         }
+        let latest_compaction = self.entries.iter().rev().find_map(|entry| match entry {
+            Entry::Compaction { seq, .. } => Some(*seq),
+            _ => None,
+        });
         for entry in &mut self.entries {
+            if let Entry::Compaction { seq, summary, .. } = entry {
+                if Some(*seq) != latest_compaction && !summary.is_empty() {
+                    *summary = String::new();
+                }
+                continue;
+            }
             trim_entry(entry, boundary);
         }
     }
@@ -1228,6 +1238,7 @@ impl Session {
         self.header.id = short_id();
         self.header.timestamp = now_ms();
         self.entries.clear();
+        self.entries.shrink_to_fit();
         self.next_seq = 1;
         let header = self.header.clone();
         self.write_json(&header)?;
@@ -1338,7 +1349,16 @@ fn trim_entry(entry: &mut Entry, boundary: u64) {
         return;
     };
     match message {
-        Message::User { .. } | Message::Image { .. } => {}
+        Message::User { content } => {
+            if content.starts_with("[后台作业 ") {
+                // 后台作业回灌不进 /tree，压缩后不再需要留在内存。
+                *content = String::new();
+            } else if content.len() > 256 {
+                // 边界之前的消息不可回退，/tree 只需要 60 字预览。
+                *content = one_line(content, 60);
+            }
+        }
+        Message::Image { .. } => {}
         Message::Assistant {
             content,
             reasoning,
@@ -1500,7 +1520,24 @@ mod tests {
         archive.append_user("归档").expect("记归档");
         drop(archive);
 
-        active.switch_to(&archive_path).expect("切到归档");
+        // 并行用例可能 fork 子进程，子进程在 exec 前会短暂继承目标文件的锁；
+        // 和 open_agent 一样做有界重试，不影响真实单进程场景。
+        let mut switched = false;
+        let mut last = String::new();
+        for _ in 0..1000 {
+            match active.switch_to(&archive_path) {
+                Ok(()) => {
+                    switched = true;
+                    break;
+                }
+                Err(err) if err.to_string().contains("正被另一个 yi 使用") => {
+                    last = err.to_string();
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(err) => panic!("切到归档：{err}"),
+            }
+        }
+        assert!(switched, "切到归档：{last}");
         let now = std::fs::read_to_string(&active_path).expect("读活动");
         assert!(now.contains("归档"), "活动会话应该是选中的归档：{now}");
         let older = std::fs::read_dir(&dir)
@@ -1819,5 +1856,59 @@ mod tests {
             .expect("边界后的助手消息");
         assert_eq!(kept, "回答二");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn compaction_releases_old_summaries_background_jobs_and_long_user_bodies() {
+        let mut session = temp_session("trim-extra");
+        session
+            .append_user(&format!(
+                "[后台作业 bash-1 完成，用时 1.0s，命令：echo]\n{}",
+                "x".repeat(4096)
+            ))
+            .unwrap();
+        session.append_user(&"很长的用户输入".repeat(200)).unwrap();
+        session
+            .append_assistant("答一".to_string(), None, vec![], Usage::default())
+            .unwrap();
+        let first_boundary = session.last_seq();
+        session
+            .append_compaction("旧摘要".repeat(500), first_boundary, 1000)
+            .unwrap();
+
+        session.append_user("问题二").unwrap();
+        session
+            .append_assistant("答二".to_string(), None, vec![], Usage::default())
+            .unwrap();
+        let second_boundary = session.last_seq();
+        session
+            .append_compaction("最新摘要".to_string(), second_boundary, 2000)
+            .unwrap();
+
+        let summaries: Vec<&str> = session
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Compaction { summary, .. } => Some(summary.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(summaries, vec!["", "最新摘要"], "旧压缩摘要应当释放");
+
+        let users: Vec<&str> = session
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Message {
+                    seq,
+                    message: Message::User { content },
+                    ..
+                } if *seq <= first_boundary => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(users[0], "", "边界前的后台作业输出应当清空");
+        assert!(users[1].len() <= 256, "边界前的长用户正文应当压成预览");
+        assert!(users[1].starts_with("很长的用户输入"));
     }
 }

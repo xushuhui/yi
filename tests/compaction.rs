@@ -102,3 +102,110 @@ fn compaction_failure_keeps_the_turn() {
         .count();
     assert_eq!(user_count, 3, "三句用户消息都应保留");
 }
+
+#[test]
+fn handoff_saves_a_document_and_compacts_the_session() {
+    let server = start_server(vec![
+        plain_response(&["第一轮回答"]),
+        plain_response(&["第二轮回答"]),
+        plain_response(&["## 目标\n继续处理 web\n\n## 下一步\n1. 跑测试"]),
+    ]);
+    let home = temp_home("handoff-home");
+    let workspace = temp_home("handoff-ws");
+    let mut agent = Agent::new(
+        &config(server.port, &home, None),
+        &workspace.to_string_lossy(),
+        &session_path(&home),
+    )
+    .expect("打开会话");
+
+    collect(&mut agent, "Q1");
+    collect(&mut agent, "Q2");
+
+    let outcome = agent
+        .handoff("继续处理 web", &mut |_| {})
+        .expect("生成交接文档");
+    assert!(outcome.compacted, "有两轮对话时应该压缩当前会话");
+
+    let saved = std::fs::read_to_string(&outcome.path).expect("读交接文档");
+    assert!(saved.contains("## 目标"), "文档应包含交接结构：{saved}");
+    assert!(
+        saved.contains("继续处理 web"),
+        "文档应保留本次重点：{saved}"
+    );
+
+    let entries = session_entries(&home);
+    let compaction = entries
+        .iter()
+        .find(|entry| entry["type"] == "compaction")
+        .expect("应该写入压缩条目");
+    assert_eq!(
+        compaction["summary"].as_str().expect("摘要正文"),
+        saved,
+        "压缩摘要应与交接文档完全一致"
+    );
+
+    let bodies = server.bodies.lock();
+    let request = &bodies[2];
+    let messages = request["messages"].as_array().expect("请求消息");
+    let last = messages.last().expect("最后一条消息");
+    assert!(
+        last["content"]
+            .as_str()
+            .expect("最后一条 content")
+            .contains("继续处理 web"),
+        "交接请求应带上本次重点：{last}"
+    );
+    assert_eq!(request["stream"], true, "交接应走流式请求以支持取消");
+
+    std::fs::remove_file(&outcome.path).expect("清理交接文档");
+}
+
+#[test]
+fn handoff_still_saves_a_document_when_there_is_nothing_to_compact() {
+    let server = start_server(vec![
+        plain_response(&["唯一回答"]),
+        plain_response(&["## 目标\n短会话"]),
+    ]);
+    let home = temp_home("handoff-short-home");
+    let workspace = temp_home("handoff-short-ws");
+    let mut agent = Agent::new(
+        &config(server.port, &home, None),
+        &workspace.to_string_lossy(),
+        &session_path(&home),
+    )
+    .expect("打开会话");
+
+    collect(&mut agent, "只有一个问题");
+    let outcome = agent.handoff("", &mut |_| {}).expect("生成交接文档");
+    assert!(!outcome.compacted, "只有一轮对话时没有可压缩的前缀");
+
+    let entries = session_entries(&home);
+    assert!(
+        !entries.iter().any(|entry| entry["type"] == "compaction"),
+        "没有可压缩前缀时不应写压缩条目：{entries:?}"
+    );
+    let saved = std::fs::read_to_string(&outcome.path).expect("读交接文档");
+    assert!(saved.contains("短会话"), "文档仍应落盘：{saved}");
+
+    std::fs::remove_file(&outcome.path).expect("清理交接文档");
+}
+
+#[test]
+fn handoff_rejects_an_empty_session_without_calling_the_model() {
+    let server = start_server(vec![]);
+    let home = temp_home("handoff-empty-home");
+    let workspace = temp_home("handoff-empty-ws");
+    let mut agent = Agent::new(
+        &config(server.port, &home, None),
+        &workspace.to_string_lossy(),
+        &session_path(&home),
+    )
+    .expect("打开会话");
+
+    let err = agent.handoff("", &mut |_| {}).expect_err("空会话应拒绝");
+    assert!(
+        err.to_string().contains("还没有可交接"),
+        "错误应说明没有内容：{err}"
+    );
+}

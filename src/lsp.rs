@@ -399,7 +399,9 @@ fn read_loop(stdout: impl Read, tx: mpsc::Sender<Value>) {
                 length = value.trim().parse().unwrap_or(0);
             }
         }
-        if length == 0 {
+        // 单条 LSP 响应的上限，防止异常 Content-Length 触发巨额内存分配。
+        const MAX_LSP_MESSAGE: usize = 64 * 1024 * 1024;
+        if length == 0 || length > MAX_LSP_MESSAGE {
             continue;
         }
         let mut body = vec![0u8; length];
@@ -408,6 +410,11 @@ fn read_loop(stdout: impl Read, tx: mpsc::Sender<Value>) {
         }
         match serde_json::from_slice::<Value>(&body) {
             Ok(message) => {
+                // 服务器主动推来的通知（诊断、进度、日志）没有 id，主线程本来就会丢弃；
+                // 在读线程里直接过滤，避免长时间不调用 lsp 时在通道里无限堆积。
+                if message.get("id").is_none() {
+                    continue;
+                }
                 if tx.send(message).is_err() {
                     return;
                 }
@@ -561,5 +568,23 @@ mod tests {
         let uri = file_uri(&path);
         assert!(uri.starts_with("file:///tmp/%E4%B8%AD%E6%96%87%20"));
         assert_eq!(uri_to_path(&uri), path);
+    }
+
+    #[test]
+    fn read_loop_drops_server_notifications_without_id() {
+        let notif = r#"{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{}}"#;
+        let reply = r#"{"jsonrpc":"2.0","id":7,"result":[]}"#;
+        let wire = format!(
+            "Content-Length: {}\r\n\r\n{}Content-Length: {}\r\n\r\n{}",
+            notif.len(),
+            notif,
+            reply.len(),
+            reply
+        );
+        let (tx, rx) = mpsc::channel();
+        read_loop(wire.as_bytes(), tx);
+        let received: Vec<Value> = rx.try_iter().collect();
+        assert_eq!(received.len(), 1, "无 id 的通知应当在读线程里被直接丢弃");
+        assert_eq!(received[0]["id"], 7);
     }
 }

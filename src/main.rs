@@ -28,7 +28,6 @@ fn main() {
 
 fn run() -> Result<()> {
     yi::crash::install_hook();
-    let mut web_port = None;
     let mut args = std::env::args().skip(1);
     if let Some(arg) = args.next() {
         match arg.as_str() {
@@ -40,26 +39,7 @@ fn run() -> Result<()> {
                 println!("yi {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
-            "--web" => {
-                let port = match args.next() {
-                    Some(raw) => raw
-                        .parse::<u16>()
-                        .map_err(|_| Error::Config(format!("网页端口不是数字：{raw}")))?,
-                    None => 8787,
-                };
-                web_port = Some(port);
-            }
-            other if other.starts_with("--web=") => {
-                let raw = &other["--web=".len()..];
-                let port = raw
-                    .parse::<u16>()
-                    .map_err(|_| Error::Config(format!("网页端口不是数字：{raw}")))?;
-                web_port = Some(port);
-            }
             other => return Err(Error::Config(format!("未知参数 {other}；用 -h 查看用法"))),
-        }
-        if let Some(extra) = args.next() {
-            return Err(Error::Config(format!("多余参数 {extra}；用 -h 查看用法")));
         }
     }
 
@@ -129,24 +109,8 @@ fn run() -> Result<()> {
         print_replay(&agent, color, &theme);
     }
 
-    let web = if let Some(port) = web_port {
-        if !interactive {
-            return Err(Error::Config(
-                "--web 需要真实终端；管道模式没有可唤醒的输入行".to_string(),
-            ));
-        }
-        let server = web::start(&cfg.home, port, break_signal.clone())?;
-        server.print_ready();
-        server.hub.set_snapshot(
-            agent.session_path(),
-            agent.cwd(),
-            agent.web_messages(),
-            web_status(&agent, &last_usage, false),
-        );
-        Some(server)
-    } else {
-        None
-    };
+    // 网页由 `/web` 在运行中启动；提前声明，主循环里按需替换。
+    let mut web: Option<web::WebServer> = None;
 
     // 上一轮里敲的字：轮末取出来放回提示符，免得白打。
     let mut draft = String::new();
@@ -249,7 +213,6 @@ fn run() -> Result<()> {
             bar.set_content(bar_content(&agent, &cwd, &last_usage, &theme));
             print!("{}", bar.refresh(&theme));
         }
-        bar.mark_dirty();
         let (line, remote) = if let Some(text) = web_line {
             (text, true)
         } else {
@@ -322,6 +285,105 @@ fn run() -> Result<()> {
                 }
             }
         } else if prompt.starts_with('/') {
+            if prompt == "/handoff" || prompt.starts_with("/handoff ") {
+                let focus = prompt["/handoff".len()..].trim();
+                let held_draft = std::mem::take(&mut draft);
+                hide_cursor();
+                announce_stage(&mut stage, "生成交接");
+                print!("{}", bar.start(&theme));
+                title.start_working();
+                yi::cancel::reset();
+                yi::cancel::arm();
+                if let Some(server) = &web {
+                    server.hub.notice("生成交接中…");
+                }
+                let result = agent.handoff(focus, &mut |event| {
+                    if matches!(event, Event::Tick) {
+                        title.spin();
+                        print!("{}", bar.tick(&theme));
+                        let _ = io::stdout().flush();
+                    }
+                });
+                show_cursor();
+                let typed_during = yi::cancel::take_draft();
+                draft = if typed_during.is_empty() {
+                    held_draft
+                } else {
+                    typed_during
+                };
+                yi::cancel::disarm();
+
+                let output = match result {
+                    Ok(outcome) => {
+                        title.ready();
+                        program_status::done("完成 · 交接");
+                        let note = if outcome.compacted {
+                            "已压缩当前会话，继续对话即可；新会话可以读这份文档。"
+                        } else {
+                            "当前会话没有可压缩的前缀，未压缩。"
+                        };
+                        format!("交接文档：{}\n{note}\n", outcome.path.display())
+                    }
+                    Err(Error::Cancelled) => {
+                        title.ready();
+                        program_status::idle();
+                        "已取消交接，会话没有改动。\n".to_string()
+                    }
+                    Err(err) => {
+                        title.failed();
+                        program_status::error(&format!("交接失败：{err}"));
+                        format!("{err}\n")
+                    }
+                };
+                print!("{output}");
+                if bar.enabled() {
+                    bar.set_content(bar_content(&agent, &cwd, &last_usage, &theme));
+                }
+                print!("{}", bar.stop(&theme));
+                if let Some(server) = &web {
+                    server.hub.notice(output.trim_end());
+                    server
+                        .hub
+                        .refresh(agent.web_messages(), web_status(&agent, &last_usage, false));
+                    server.hub.sessions_changed();
+                }
+                continue;
+            }
+            if prompt == "/web" || prompt.starts_with("/web ") {
+                if !interactive {
+                    println!("网页需要在真实终端里开启。\n");
+                    continue;
+                }
+                if let Some(server) = &web {
+                    server.print_ready();
+                    continue;
+                }
+                let port = if prompt == "/web" {
+                    8787
+                } else {
+                    match prompt[4..].trim().parse::<u16>() {
+                        Ok(port) => port,
+                        Err(_) => {
+                            println!("端口要是数字，例如 /web 9000\n");
+                            continue;
+                        }
+                    }
+                };
+                match web::start(&cfg.home, port, break_signal.clone()) {
+                    Ok(server) => {
+                        server.print_ready();
+                        server.hub.set_snapshot(
+                            agent.session_path(),
+                            agent.cwd(),
+                            agent.web_messages(),
+                            web_status(&agent, &last_usage, false),
+                        );
+                        web = Some(server);
+                    }
+                    Err(err) => println!("{err}\n"),
+                }
+                continue;
+            }
             let result = handle_command(prompt, &mut agent, &cfg);
             print!("{}", result.output);
             if let Some(server) = &web {
@@ -346,8 +408,10 @@ fn run() -> Result<()> {
 
         let columns = render::terminal_width().unwrap_or(80);
         let mut band = render::Band::new(theme.page_bg, columns, color);
-        // 用户块和回复块之间留一行页面底色，和 omp 的消息间距一致。
-        print!("{}", band.blank());
+        // 用户块和回复块之间留两行页面底色，给一轮对话更明显的分隔。
+        for _ in 0..2 {
+            print!("{}", band.blank());
+        }
         yi::cancel::reset();
         yi::cancel::arm();
         if let Some(server) = &web {
@@ -483,6 +547,8 @@ fn run() -> Result<()> {
         print!("{}", band.paint(&tail));
         match &result {
             Ok(usage) => last_usage = usage.clone(),
+            // 取消是用户自己按的，不是错误：屏幕上不再补一行提示。
+            Err(Error::Cancelled) => {}
             Err(err) => {
                 print!("{}", band.paint(&format!("\n{err}\n")));
             }
@@ -775,11 +841,10 @@ fn print_help() {
 
 fn help_text() -> String {
     "\
-用法：yi [-h] [-v] [--web [端口]]
+用法：yi [-h] [-v]
 
   -h, --help    显示这份帮助
   -v, --version 显示版本
-  --web [端口]  开启手机网页（默认 8787），打印网址和二维码
 
 斜杠命令：
   /new                      归档当前会话，开始新的一条
@@ -787,6 +852,8 @@ fn help_text() -> String {
   /effort <档位>            设置推理强度：auto / low / high / max
   /switch <供应商>          切换供应商与模型：opencode-go / deepseek（记在会话里）
   /tree [序号]              查看会话岔路；带序号回到那条消息之前（旧路径保留）
+  /handoff [重点]           生成交接文档并压缩当前会话；文档存临时目录
+  /web [端口]               开启手机网页（默认 8787），打印网址和二维码
   /skill:<名字> [要求]      把某个技能的正文注入这一轮
   /help                     显示这份帮助
 

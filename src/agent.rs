@@ -1,16 +1,17 @@
 use std::path::{Path, PathBuf};
 
-use crate::Result;
 use crate::config::Config;
 use crate::provider::{Event, Provider};
 use crate::session::{Message, Session, ToolCall, Usage};
 use crate::tools::{Outcome, Tools};
+use crate::{Error, Result};
 
 /// 同一个调用连续失败这么多次就停：挡住真死循环，又不掐断正常的长任务。
 const REPEAT_FAILURES: usize = 3;
 /// 压缩时保留的最近原文，按 UTF-8 字节数除以 3 估算。
 const KEEP_RECENT_TOKENS: u64 = 20_000;
 const COMPACTION_PROMPT: &str = include_str!("../prompts/compaction.md");
+const HANDOFF_PROMPT: &str = include_str!("../prompts/handoff.md");
 
 /// 计划模式追加在系统提示词后面：模型从第一句就知道边界，不靠撞拒绝猜。
 /// 切到/切出计划模式会让前缀缓存失效一次，人工切换频率低，可以接受。
@@ -31,6 +32,13 @@ const PLAN_PROMPT: &str = "\n\n<plan-mode>
 计划不落盘；需要新增或修改的 ADR、术语，列进计划，等用户退出计划模式后再写。
 </plan-mode>
 ";
+
+/// `/handoff` 的结果：文档落在哪里，以及当前会话是否真的被压缩。
+#[derive(Debug)]
+pub struct HandoffOutcome {
+    pub path: PathBuf,
+    pub compacted: bool,
+}
 
 pub struct Agent {
     provider: Provider,
@@ -615,6 +623,78 @@ impl Agent {
         Ok(())
     }
 
+    /// 手动交接：用完整当前上下文生成一份给新 agent 的文档，保存到系统临时目录；
+    /// 如果存在可压缩前缀，再把同一份文档写成当前会话的压缩摘要。
+    ///
+    /// 生成期间只通过 `on(Event::Tick)` 推动界面；文档正文不进入聊天。取消、
+    /// 生成失败或文件写失败都不会改动会话。
+    pub fn handoff(&mut self, focus: &str, on: &mut dyn FnMut(Event)) -> Result<HandoffOutcome> {
+        let context = self.session.context();
+        if context.messages.is_empty() && context.summary.is_none() {
+            return Err(Error::Config("还没有可交接的对话内容".to_string()));
+        }
+
+        // 主请求的前缀是「系统提示 + 上一份摘要 + 当前消息」；这里保持同样的顺序，
+        // 只把交接要求作为最后一条 user 消息追加，尽量复用缓存。
+        let mut messages: Vec<Message> = Vec::new();
+        if let Some(previous) = context.summary {
+            messages.push(Message::User {
+                content: format!("<compaction-summary>\n{previous}\n</compaction-summary>"),
+            });
+        }
+        for message in &context.messages {
+            messages.push((**message).clone());
+        }
+        drop(context);
+
+        let mut instruction = HANDOFF_PROMPT.to_string();
+        if !focus.trim().is_empty() {
+            instruction.push_str(&format!("\n\n本次交接重点：{}", focus.trim()));
+        }
+        instruction.push_str(&format!("\n\n当前工作目录：{}", self.cwd));
+        messages.push(Message::User {
+            content: instruction,
+        });
+
+        let refs: Vec<&Message> = messages.iter().collect();
+        let system = self.system_prompt();
+        let reply = self.provider.stream(
+            system.as_ref(),
+            None,
+            &refs,
+            &serde_json::json!([]),
+            self.effort.as_deref(),
+            on,
+        )?;
+        let document = reply.content.trim();
+        if document.is_empty() {
+            return Err(Error::Api("交接文档生成结果为空".to_string()));
+        }
+
+        // 先写文件再压缩：文件失败时会话保持原样，不会出现「已经压掉但交接文档丢了」。
+        let path = handoff_path();
+        std::fs::write(&path, document)?;
+
+        let mut compacted = false;
+        if let Some(plan) = self.session.plan_compaction(KEEP_RECENT_TOKENS) {
+            let count = plan.messages_to_summarize.len();
+            let tokens_before = plan.tokens_before;
+            self.session
+                .append_compaction(document.to_string(), plan.first_kept_seq, tokens_before)
+                .map_err(|err| {
+                    Error::Config(format!(
+                        "交接文档已保存到 {}，但压缩失败：{err}",
+                        path.display()
+                    ))
+                })?;
+            compacted = true;
+            on(Event::Notice(format!(
+                "已压缩上下文：{count} 条消息（约 {tokens_before} token）→ 交接摘要"
+            )));
+        }
+        Ok(HandoffOutcome { path, compacted })
+    }
+
     pub fn set_effort(&mut self, effort: Option<String>) -> Result<()> {
         self.session
             .append_effort(effort.as_deref().unwrap_or("auto"))?;
@@ -623,8 +703,36 @@ impl Agent {
     }
 
     pub fn new_session(&mut self) -> Result<PathBuf> {
-        self.session.archive()
+        let archived = self.session.archive()?;
+        self.tools.clear_snapshots();
+        Ok(archived)
     }
+}
+
+/// 交接文档的落点：系统临时目录，文件名带本地时间和毫秒，避免同秒覆盖。
+fn handoff_path() -> PathBuf {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0);
+    let seconds = (millis / 1000) as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let local = unsafe { libc::localtime_r(&seconds, &mut tm) };
+    let stamp = if local.is_null() {
+        format!("{millis}")
+    } else {
+        format!(
+            "{:04}{:02}{:02}-{:02}{:02}{:02}-{:03}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec,
+            millis % 1000
+        )
+    };
+    std::env::temp_dir().join(format!("yi-handoff-{stamp}.md"))
 }
 
 /// 跑一个子 agent：独立上下文、只读工具，结果只有最后一段话。

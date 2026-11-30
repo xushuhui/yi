@@ -699,6 +699,8 @@ fn markdown_tokens(raw: &str) -> Vec<String> {
             continue;
         }
         let start = index;
+        // 至少推进一个字符：未闭合的反引号或星号当作普通字符消费，避免原地死循环。
+        index += 1;
         while index < chars.len() && !chars[index].is_whitespace() && chars[index] != '`' {
             index += 1;
         }
@@ -713,14 +715,36 @@ fn find_double_star(chars: &[char], from: usize) -> Option<usize> {
         .find(|&index| chars[index] == '*' && chars[index + 1] == '*')
 }
 
+/// 按 `|` 切分表格单元格：跳过行内代码（反引号）内部和转义的 `\|`，
+/// 避免把 `` `a | b` `` 劈成两个带孤立反引号的残片。
 fn split_cells(row: &str) -> Vec<String> {
     let trimmed = row.trim();
     let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
     let inner = inner.strip_suffix('|').unwrap_or(inner);
-    inner
-        .split('|')
-        .map(|cell| cell.trim().to_string())
-        .collect()
+    let mut cells = Vec::new();
+    let mut current = String::new();
+    let mut in_code = false;
+    let mut chars = inner.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && !in_code && chars.peek() == Some(&'|') {
+            chars.next();
+            current.push('|');
+            continue;
+        }
+        if ch == '`' {
+            in_code = !in_code;
+            current.push(ch);
+            continue;
+        }
+        if ch == '|' && !in_code {
+            cells.push(current.trim().to_string());
+            current.clear();
+            continue;
+        }
+        current.push(ch);
+    }
+    cells.push(current.trim().to_string());
+    cells
 }
 
 /// `---:` 右对齐、`:---:` 居中，其余左对齐。
@@ -1521,5 +1545,28 @@ mod tests {
         let line = tool_line("bash", "ERROR: 退出码 1", true, &DRACULA);
         assert!(line.contains(DRACULA.error), "{line}");
         assert!(!line.contains("ERROR: "), "去掉前缀只留原因：{line}");
+    }
+
+    #[test]
+    fn an_unclosed_backtick_in_a_narrow_table_does_not_hang() {
+        let mut renderer = Renderer::with_highlighter(true, false).with_width(24);
+        let input = "| 列 | 说明 |\n|---|---|\n| a | 孤立的 ` 反引号和很长很长的一段文字 |\n\n";
+        let out = format!("{}{}", renderer.push(input), renderer.finish());
+        let plain = strip_ansi(&out);
+        assert!(plain.contains("孤立的"), "{plain}");
+        assert!(plain.contains('`'), "{plain}");
+    }
+
+    #[test]
+    fn a_pipe_inside_inline_code_does_not_split_table_cells() {
+        let cells = split_cells("| `git log | head` | `a \\| b` | 普通 \\| 文本 |");
+        assert_eq!(cells, vec!["`git log | head`", "`a \\| b`", "普通 | 文本"]);
+
+        let mut renderer = Renderer::with_highlighter(true, false).with_width(28);
+        let input = "| 命令 | 用途 |\n|---|---|\n| `git log | head -n 20` | 查看最近提交记录 |\n\n";
+        let out = format!("{}{}", renderer.push(input), renderer.finish());
+        let plain = strip_ansi(&out);
+        assert!(plain.contains("git log |"), "{plain}");
+        assert!(plain.contains("查看最近提交"), "{plain}");
     }
 }
