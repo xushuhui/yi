@@ -14,7 +14,7 @@ jobs:
   check:
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # 镜像自带的 Rust 会随镜像更新漂移；与发布流水线一样先拉到 stable。
       - name: Toolchain
         run: |

@@ -27,7 +27,7 @@ jobs:
             target: x86_64-unknown-linux-gnu
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # 镜像自带的 Rust 版本会随镜像更新漂移；这里先拉到当前 stable。
       - name: Toolchain
         run: |
@@ -45,7 +45,7 @@ jobs:
           else
             shasum -a 256 "yi-${{ matrix.target }}" > "yi-${{ matrix.target }}.sha256"
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: yi-${{ matrix.target }}
           path: yi-${{ matrix.target }}*
@@ -57,8 +57,8 @@ jobs:
       # gh release 需要在一个 git 仓库里跑（--generate-notes 会读提交历史），
       # 这个 job 只下载产物、没有 checkout，少了这一步就是
       # 「fatal: not a git repository」。
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
